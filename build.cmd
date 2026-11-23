@@ -37,6 +37,7 @@ if errorlevel 1 (
 )
 
 copy /Y "%SDLROOT%\bin\SDL2.dll" . >nul
+copy /Y "%MINGW%\libwinpthread-1.dll" . >nul
 if exist third_party\Genesis-Plus-GX-master\genesis_plus_gx_libretro.dll (
     copy /Y third_party\Genesis-Plus-GX-master\genesis_plus_gx_libretro.dll . >nul
 ) else (

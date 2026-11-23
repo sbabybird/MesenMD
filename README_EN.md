@@ -74,6 +74,7 @@ mesenmd/
 ├── MesenMD.exe         # build output
 ├── mask_md.png         # side-mask overlay (optional; falls back to vector art)
 ├── SDL2.dll            # runtime dependency
+├── libwinpthread-1.dll # MinGW runtime dependency
 └── genesis_plus_gx_libretro.dll     # core runtime
 ```
 
@@ -221,6 +222,7 @@ Gamepad notes:
 ## Compatibility & Notes
 
 - The core is loaded dynamically via `LoadLibrary` from `genesis_plus_gx_libretro.dll`, which must be in the same directory as `MesenMD.exe`.
+- The MinGW-built `MesenMD.exe` depends on `libwinpthread-1.dll` (copied next to it by `build.cmd`); the release package already includes it.
 - ROM paths are passed as UTF-8 and the core opens the file itself (`need_fullpath`), so non-ASCII (e.g. Chinese) paths work.
 - For Sega CD / 32X games that require extra BIOS files, place the relevant BIOS in the ROM directory; a system-directory setting may be added later in `Config`.
 - "Show side mask" uses the bundled black Mega Drive / Genesis bezel `mask_md.png`, which must be in the same directory as `MesenMD.exe`; if missing it falls back to the built-in vector art.

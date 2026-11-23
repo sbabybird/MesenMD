@@ -74,6 +74,7 @@ mesenmd/
 ├── MesenMD.exe         # 编译产物
 ├── mask_md.png         # 侧边遮罩图（可缺失，缺失时退化为矢量插画）
 ├── SDL2.dll            # 运行时依赖
+├── libwinpthread-1.dll # MinGW 运行时依赖
 └── genesis_plus_gx_libretro.dll     # 核心运行时
 ```
 
@@ -221,6 +222,7 @@ MesenMD.exe "C:\path\to\game.md"
 ## 兼容性与说明
 
 - 核心通过 `LoadLibrary` 动态加载 `genesis_plus_gx_libretro.dll`，该 DLL 需与 `MesenMD.exe` 同目录。
+- MinGW 编译的 `MesenMD.exe` 依赖 `libwinpthread-1.dll`（`build.cmd` 已自动复制到 exe 同目录），发布包已包含该文件。
 - ROM 路径按 UTF-8 传递，核心会自行打开文件（`need_fullpath`），因此支持中文路径。
 - 若运行 Sega CD / 32X 等需要扩展 BIOS 的游戏，请将对应 BIOS 放到 ROM 所在目录，或稍后可在 `配置` 中增加系统目录设置。
 - 「显示侧边遮罩」使用随程序附带的黑色 Mega Drive / Genesis 主机遮罩 `mask_md.png`，该文件需与 `MesenMD.exe` 同目录；缺失时自动回退为内置矢量插画。
