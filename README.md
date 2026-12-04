@@ -4,7 +4,7 @@
 
 > English: [README_EN.md](README_EN.md)
 
-**当前版本：v1.0.17**  ·  Windows (MinGW-w64)  ·  作者：[sbabybird](https://github.com/sbabybird)
+**当前版本：v1.3.1**  ·  Windows (MinGW-w64)  ·  作者：[sbabybird](https://github.com/sbabybird)
 
 - **核心**：[Genesis Plus GX (libretro)](https://github.com/libretro/Genesis-Plus-GX) —— RetroArch 的官方 MD 核心，精度高，支持 MD / Sega CD / Master System / Game Gear。
 - **前端界面**：SDL2 + OpenGL 3 + Dear ImGui，深色主题，行为与外观尽量贴近 Mesen2。
@@ -50,9 +50,13 @@
 - [x] 视频滤镜：LCD Grid / CRT / Scanlines（官方 RetroArch GLSL shader）
 - [x] 自动保存 / 自动加载游戏状态（关闭 / 打开时可分别开关，首页点击最近游戏始终恢复）
 - [x] 自动保存 / 自动加载 SRAM 电池存档（关闭 / 打开游戏时，写入 `.srm` 文件）
-- [x] 侧边遮罩：使用随程序附带的黑色 Mega Drive / Genesis 主机遮罩填充两侧（视频 -> 显示侧边遮罩）
+- [x] 快进（默认 Tab，2x / 4x / 8x / 不限）与逐帧执行（默认 N）
+- [x] 状态管理器：自动槽 + 1-10 槽位，含缩略图、保存时间、文件大小、导入 / 导出
+- [x] 截图：默认热键 P，PNG 保存到 exe 同级 `screenshots` 目录
+- [x] 金手指：支持 Game Genie 与 PAR / 补丁格式，按游戏保存，可逐条启用 / 禁用
+- [x] 侧边遮罩：内置矢量绘制的 Mega Drive / Genesis 边框，随窗口自适应（视频 -> 显示侧边遮罩）
 - [x] 记忆窗口位置与大小（窗口被移到屏幕外时自动居中）
-- [x] 首页：去掉标题与滚动条，截图自动缩放并居中，背景水印 + 产品标语
+- [x] 首页：固定尺寸快照卡片，按实际数量逐行居中；卡片过多时垂直滚动
 - [x] 关于对话框：作者信息 + 一键打开 GitHub 仓库
 - [x] 界面主题：亮色 / 暗色 / 跟随系统
 
@@ -72,7 +76,6 @@ mesenmd/
 │   └── Genesis-Plus-GX-master/      # 核心源码（含已编译 DLL）
 ├── build.cmd           # 一键编译前端 + 复制运行时依赖
 ├── MesenMD.exe         # 编译产物
-├── mask_md.png         # 侧边遮罩图（可缺失，缺失时退化为矢量插画）
 ├── SDL2.dll            # 运行时依赖
 ├── libwinpthread-1.dll # MinGW 运行时依赖
 └── genesis_plus_gx_libretro.dll     # 核心运行时
@@ -177,6 +180,9 @@ MesenMD.exe "C:\path\to\game.md"
 | F1 - F10 | 快速加载状态槽 1-10 |
 | Shift+F1 - F10 | 快速保存状态槽 1-10 |
 | F12 | 重置游戏 |
+| Tab | 按住快进（2x / 4x / 8x / 不限） |
+| N | 暂停时逐帧执行 |
+| P | 截图 |
 | Space | 暂停 / 继续 |
 | Ctrl+O | 打开 ROM |
 | Ctrl+W | 关闭游戏 |
@@ -224,18 +230,18 @@ MesenMD.exe "C:\path\to\game.md"
 - 核心通过 `LoadLibrary` 动态加载 `genesis_plus_gx_libretro.dll`，该 DLL 需与 `MesenMD.exe` 同目录。
 - MinGW 编译的 `MesenMD.exe` 依赖 `libwinpthread-1.dll`（`build.cmd` 已自动复制到 exe 同目录），发布包已包含该文件。
 - ROM 路径按 UTF-8 传递，核心会自行打开文件（`need_fullpath`），因此支持中文路径。
-- 若运行 Sega CD / 32X 等需要扩展 BIOS 的游戏，请将对应 BIOS 放到 ROM 所在目录，或稍后可在 `配置` 中增加系统目录设置。
-- 「显示侧边遮罩」使用随程序附带的黑色 Mega Drive / Genesis 主机遮罩 `mask_md.png`，该文件需与 `MesenMD.exe` 同目录；缺失时自动回退为内置矢量插画。
+- 若运行 Sega CD / 32X 等需要扩展 BIOS 的游戏，可在 `配置 -> 系统` 中指定 BIOS 目录；默认目录为 exe 同级的 `system`。
+- 「显示侧边遮罩」为内置矢量绘制，不依赖外部图片文件；窄窗口下会自动隐藏侧边装饰，避免挤压游戏画面。
 - 本项目为个人学习项目，无官方支援；界面细节仍在逐步完善。
 
 ---
 
 ## 许可
 
-- Genesis Plus GX：GPLv3。
+- Genesis Plus GX：自定义非商业许可（不得出售，不得用于商业产品或活动；修改版分发需包含完整源码）。完整条款见 `LICENSE-Genesis-Plus-GX.txt`。
 - Dear ImGui：MIT。
 - SDL2：zlib。
-- 本项目前端代码：随核心以 GPLv3 发布。
+- 本项目前端代码：以仓库当前声明为准；发布包必须同时附带第三方许可与 `THIRD_PARTY_NOTICES.txt`。
 
 请仅使用你合法拥有的游戏 ROM / BIOS。
 

@@ -4,7 +4,7 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 
 > 中文版：看 [README.md](README.md)
 
-**Current version: v1.0.17**  ·  Windows (MinGW-w64)  ·  Author: [sbabybird](https://github.com/sbabybird)
+**Current version: v1.3.1**  ·  Windows (MinGW-w64)  ·  Author: [sbabybird](https://github.com/sbabybird)
 
 - **Core**: [Genesis Plus GX (libretro)](https://github.com/libretro/Genesis-Plus-GX) — the official MD core used by RetroArch; high accuracy, supports MD / Sega CD / Master System / Game Gear.
 - **Front-end**: SDL2 + OpenGL 3 + Dear ImGui, dark theme, behavior and appearance as close to Mesen2 as possible.
@@ -50,9 +50,13 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 - [x] Video filters: LCD Grid / CRT / Scanlines (official RetroArch GLSL shaders)
 - [x] Auto-save / auto-load game state (toggled separately on close / open; home-page clicks always resume)
 - [x] Auto-save / auto-load SRAM (battery) saves as a `.srm` file on close / open
-- [x] Side mask: uses the bundled black Mega Drive / Genesis console bezel to fill the side bars (Video -> Show side mask)
+- [x] Fast-forward (default Tab, 2x / 4x / 8x / unlimited) and frame step (default N)
+- [x] State manager: auto slot + slots 1-10 with snapshots, timestamps, sizes, import / export
+- [x] Screenshots: default hotkey P, PNG files saved to the `screenshots` folder next to the exe
+- [x] Cheats: Game Genie and PAR / patch formats, saved per game, individually enable / disable
+- [x] Side mask: built-in vector Mega Drive / Genesis bezel that adapts to the window (Video -> Show side mask)
 - [x] Window position / size memory (re-centers if the window is off-screen)
-- [x] Home page: no title or scrollbar, thumbnails auto-fit and center, faint watermark + product tagline
+- [x] Home page: fixed-size snapshot cards centered per row; vertical scrolling when the list grows
 - [x] About dialog: author info + Open GitHub button
 - [x] UI themes: Light / Dark / follow system
 
@@ -72,7 +76,6 @@ mesenmd/
 │   └── Genesis-Plus-GX-master/      # core source (includes prebuilt DLL)
 ├── build.cmd           # one-click front-end build + copy runtime deps
 ├── MesenMD.exe         # build output
-├── mask_md.png         # side-mask overlay (optional; falls back to vector art)
 ├── SDL2.dll            # runtime dependency
 ├── libwinpthread-1.dll # MinGW runtime dependency
 └── genesis_plus_gx_libretro.dll     # core runtime
@@ -177,6 +180,9 @@ You can also use `File -> Open ROM...` (Ctrl+O) to pick `.md / .bin / .gen / .sm
 | F1 - F10 | Quick-load state slot 1-10 |
 | Shift+F1 - F10 | Quick-save state slot 1-10 |
 | F12 | Reset game |
+| Tab | Hold to fast-forward (2x / 4x / 8x / unlimited) |
+| N | Frame step while paused |
+| P | Take screenshot |
 | Space | Pause / Resume |
 | Ctrl+O | Open ROM |
 | Ctrl+W | Close game |
@@ -224,18 +230,18 @@ Gamepad notes:
 - The core is loaded dynamically via `LoadLibrary` from `genesis_plus_gx_libretro.dll`, which must be in the same directory as `MesenMD.exe`.
 - The MinGW-built `MesenMD.exe` depends on `libwinpthread-1.dll` (copied next to it by `build.cmd`); the release package already includes it.
 - ROM paths are passed as UTF-8 and the core opens the file itself (`need_fullpath`), so non-ASCII (e.g. Chinese) paths work.
-- For Sega CD / 32X games that require extra BIOS files, place the relevant BIOS in the ROM directory; a system-directory setting may be added later in `Config`.
-- "Show side mask" uses the bundled black Mega Drive / Genesis bezel `mask_md.png`, which must be in the same directory as `MesenMD.exe`; if missing it falls back to the built-in vector art.
+- For Sega CD / 32X games that require extra BIOS files, select the BIOS folder in `Config -> System`; the default is the `system` folder next to the executable.
+- "Show side mask" is drawn with built-in vector art and does not depend on external image files; it hides automatically in narrow windows to avoid squeezing the game.
 - This is a personal learning project with no official support; UI details are still evolving.
 
 ---
 
 ## License
 
-- Genesis Plus GX: GPLv3.
+- Genesis Plus GX: custom non-commercial license (may not be sold or used in a commercial product/activity; modified redistributions must include complete source). Full terms: `LICENSE-Genesis-Plus-GX.txt`.
 - Dear ImGui: MIT.
 - SDL2: zlib.
-- This project's front-end code: released under GPLv3 along with the core.
+- This project's front-end code: subject to the repository's current declaration; release packages must include third-party licenses and `THIRD_PARTY_NOTICES.txt`.
 
 Please only use game ROM / BIOS files you legally own.
 

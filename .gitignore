@@ -9,11 +9,14 @@ genesis_plus_gx_libretro.dll
 # Runtime config
 mesenmd.cfg
 imgui.ini
+system/
+saves/
 
 # Scratch / temp / test data
 _scratch/
 *.log
 thumbnails/
+screenshots/shot-*.png
 dist/
 
 # Downloaded dependencies (re-obtain from upstream)

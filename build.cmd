@@ -26,7 +26,7 @@ if not exist "%MINGW%\g++.exe" (
   "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" ^
   "%IMGUI%\backends\imgui_impl_sdl2.cpp" "%IMGUI%\backends\imgui_impl_opengl3.cpp" ^
   -L"%SDLROOT%\lib" ^
-  -lmingw32 -lSDL2main -lSDL2 -lshell32 -lopengl32 -lgdi32 -lwinmm -lcomdlg32 ^
+  -lmingw32 -lSDL2main -lSDL2 -lshell32 -lole32 -lopengl32 -lgdi32 -lwinmm -lcomdlg32 ^
   -static-libgcc -static-libstdc++ ^
   -o MesenMD.exe
 

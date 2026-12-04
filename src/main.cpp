@@ -8,6 +8,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <cstdio>
 #include <cstdint>
@@ -23,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.0.17"
+#define MESENMD_VERSION "1.3.1"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -51,12 +52,14 @@ const char* g_scancodeNames[SDL_NUM_SCANCODES] = { nullptr };
 enum HotkeyID
 {
     HK_SAVE, HK_LOAD, HK_RESET, HK_EXIT_GAME, HK_QUIT, HK_PAUSE, HK_FULLSCREEN,
+    HK_FAST_FORWARD, HK_FRAME_STEP, HK_SCREENSHOT,
     HK_COUNT
 };
 
 const char* g_hotkeyNamesEnglish[HK_COUNT] =
 {
-    "Save State", "Load State", "Reset", "Exit Game", "Quit Program", "Pause", "Fullscreen"
+    "Save State", "Load State", "Reset", "Exit Game", "Quit Program", "Pause", "Fullscreen",
+    "Fast Forward", "Frame Step", "Screenshot"
 };
 const char* g_hotkeyNamesChinese[HK_COUNT] =
 {
@@ -66,7 +69,10 @@ const char* g_hotkeyNamesChinese[HK_COUNT] =
     "退出游戏",
     "退出程序",
     "暂停",
-    "全屏"
+    "全屏",
+    "快进",
+    "逐帧",
+    "截图"
 };
 
 static const SDL_GameControllerButton g_defaultHotkeyMod[HK_COUNT] =
@@ -77,7 +83,10 @@ static const SDL_GameControllerButton g_defaultHotkeyMod[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_BACK,        // Exit Game   (Select + Start)
     SDL_CONTROLLER_BUTTON_BACK,        // Quit Program (Select + Y)
     SDL_CONTROLLER_BUTTON_BACK,        // Pause       (Select + A)
-    SDL_CONTROLLER_BUTTON_BACK         // Fullscreen  (Select + B)
+    SDL_CONTROLLER_BUTTON_BACK,        // Fullscreen  (Select + B)
+    SDL_CONTROLLER_BUTTON_INVALID,     // Fast Forward
+    SDL_CONTROLLER_BUTTON_INVALID,     // Frame Step
+    SDL_CONTROLLER_BUTTON_INVALID      // Screenshot
 };
 static const SDL_GameControllerButton g_defaultHotkeyButton[HK_COUNT] =
 {
@@ -87,7 +96,10 @@ static const SDL_GameControllerButton g_defaultHotkeyButton[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_START,         // Exit Game   (Select + Start)
     SDL_CONTROLLER_BUTTON_Y,             // Quit Program (Select + Y)
     SDL_CONTROLLER_BUTTON_A,             // Pause       (Select + A)
-    SDL_CONTROLLER_BUTTON_B              // Fullscreen  (Select + B)
+    SDL_CONTROLLER_BUTTON_B,             // Fullscreen  (Select + B)
+    SDL_CONTROLLER_BUTTON_INVALID,       // Fast Forward
+    SDL_CONTROLLER_BUTTON_INVALID,       // Frame Step
+    SDL_CONTROLLER_BUTTON_INVALID        // Screenshot
 };
 
 #define MAX_HOTKEY_KEYS_PER_ACTION 16
@@ -123,9 +135,15 @@ static const HotkeyKey g_defaultHotkeyKeys[HK_COUNT][MAX_HOTKEY_KEYS_PER_ACTION]
     // Pause
     { {SDL_SCANCODE_SPACE, 0, 0} },
     // Fullscreen
-    { {SDL_SCANCODE_F11, 0, 0} }
+    { {SDL_SCANCODE_F11, 0, 0} },
+    // Fast Forward (hold)
+    { {SDL_SCANCODE_TAB, 0, 0} },
+    // Frame Step
+    { {SDL_SCANCODE_N, 0, 0} },
+    // Screenshot
+    { {SDL_SCANCODE_P, 0, 0} }
 };
-static const int g_defaultHotkeyKeyCount[HK_COUNT] = {10, 10, 1, 1, 1, 1, 1};
+static const int g_defaultHotkeyKeyCount[HK_COUNT] = {10, 10, 1, 1, 1, 1, 1, 1, 1, 1};
 
 #define MAX_KEYS_PER_ACTION 8
 #define MAX_PAD_BINDINGS_PER_ACTION 8
@@ -197,6 +215,13 @@ static int detectSystemLanguage()
 
 struct Config
 {
+    struct CheatEntry
+    {
+        std::string name;
+        std::string code;
+        bool enabled = true;
+    };
+
     int videoScale = 0;              // 0 = fit, 1+ = integer scale
     bool filterBilinear = false;
     bool showFps = false;
@@ -211,6 +236,13 @@ struct Config
     int  aspectRatio = 0;         // video aspect: 0=Auto(core) 1=4:3 2=Original
     int  language = detectSystemLanguage(); // UI language: 0=English, 1=Chinese (defaults to system)
     int  theme = 0;               // UI theme: 0=System(auto), 1=Dark, 2=Light
+    std::string systemDirectory;  // empty = <exe>\\system
+    std::string saveDirectory;    // empty = <exe>\\saves
+    int  region = 0;              // 0=Auto 1=NTSC-U 2=PAL 3=NTSC-J
+    bool useBios = false;
+    int  fastForwardSpeed = 4;    // 2x, 4x, 8x, 0=unlimited
+    std::map<std::string, std::vector<CheatEntry>> cheats; // keyed by ROM path hash
+    std::map<std::string, std::string> coreOptions;
     int  windowX = SDL_WINDOWPOS_CENTERED;
     int  windowY = SDL_WINDOWPOS_CENTERED;
     int  windowW = 1024;
@@ -324,6 +356,15 @@ static int actionToRetroId(int action)
 static Emulator g_emu;
 static Config   g_cfg;
 
+static std::string resolvedSystemDirectory();
+static std::string resolvedSaveDirectory();
+static void applyEmulatorSettings();
+static GLuint getThumbTexture(const std::string& path);
+static void forgetThumbTexture(const std::string& path);
+static std::string thumbPathForRom();
+static std::string thumbPathForPath(const std::string& rom);
+static std::string appDir();
+
 static SDL_Window*   g_window   = nullptr;
 static SDL_GLContext g_glContext= nullptr;
 static SDL_AudioDeviceID g_audioDev = 0;
@@ -332,10 +373,15 @@ static GLuint g_tex = 0;
 static int g_texW = 0, g_texH = 0;
 static std::vector<uint8_t> g_rgba;
 
-static GLuint g_maskTex = 0;      // ready-made black MD side-mask overlay texture
-
 static bool g_showVideo   = false;
 static bool g_showInput   = false;
+static bool g_showSystem  = false;
+static bool g_showCoreOptions = false;
+static bool g_showStates = false;
+static bool g_showCheats = false;
+static int  g_stateDeletePending = -1;
+static char g_cheatName[64] = { 0 };
+static char g_cheatCode[96] = { 0 };
 static bool g_showAbout   = false;
 static int  g_rebindAction = -1;
 static int  g_rebindSlot   = -1;
@@ -439,18 +485,6 @@ static std::string configPath()
     return dir + "\\mesenmd.cfg";
 }
 
-// Resolve a path to an asset that ships next to the executable.
-static std::string assetPath(const char* name)
-{
-    char exe[MAX_PATH] = { 0 };
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir = exe;
-    size_t pos = dir.find_last_of("\\/");
-    if (pos != std::string::npos)
-        dir = dir.substr(0, pos);
-    return dir + "\\" + name;
-}
-
 static void populateScancodeNames()
 {
     for (int i = 0; i < SDL_NUM_SCANCODES; ++i)
@@ -513,6 +547,23 @@ static void saveConfig()
     ss << "aspectRatio=" << g_cfg.aspectRatio << "\n";
     ss << "language=" << g_cfg.language << "\n";
     ss << "theme=" << g_cfg.theme << "\n";
+    ss << "systemDirectory=" << g_cfg.systemDirectory << "\n";
+    ss << "saveDirectory=" << g_cfg.saveDirectory << "\n";
+    ss << "region=" << g_cfg.region << "\n";
+    ss << "useBios=" << (g_cfg.useBios ? 1 : 0) << "\n";
+    ss << "fastForwardSpeed=" << g_cfg.fastForwardSpeed << "\n";
+    for (const auto& kv : g_cfg.cheats)
+    {
+        for (size_t i = 0; i < kv.second.size(); ++i)
+        {
+            const Config::CheatEntry& cheat = kv.second[i];
+            ss << "cheat." << kv.first << "." << i << ".enabled=" << (cheat.enabled ? 1 : 0) << "\n";
+            ss << "cheat." << kv.first << "." << i << ".name=" << cheat.name << "\n";
+            ss << "cheat." << kv.first << "." << i << ".code=" << cheat.code << "\n";
+        }
+    }
+    for (const auto& kv : g_cfg.coreOptions)
+        ss << "core." << kv.first << "=" << kv.second << "\n";
     ss << "windowX=" << g_cfg.windowX << "\n";
     ss << "windowY=" << g_cfg.windowY << "\n";
     ss << "windowW=" << g_cfg.windowW << "\n";
@@ -573,6 +624,33 @@ static void loadConfig()
         else if (key == "aspectRatio") g_cfg.aspectRatio = std::atoi(val.c_str());
         else if (key == "language") g_cfg.language = std::atoi(val.c_str());
         else if (key == "theme") g_cfg.theme = std::atoi(val.c_str());
+        else if (key == "systemDirectory") g_cfg.systemDirectory = val;
+        else if (key == "saveDirectory") g_cfg.saveDirectory = val;
+        else if (key == "region") g_cfg.region = std::atoi(val.c_str());
+        else if (key == "useBios") g_cfg.useBios = std::atoi(val.c_str()) != 0;
+        else if (key == "fastForwardSpeed") g_cfg.fastForwardSpeed = std::atoi(val.c_str());
+        else if (key.rfind("cheat.", 0) == 0)
+        {
+            std::string rest = key.substr(6);
+            size_t d1 = rest.find('.');
+            size_t d2 = (d1 == std::string::npos) ? std::string::npos : rest.find('.', d1 + 1);
+            if (d1 != std::string::npos && d2 != std::string::npos)
+            {
+                std::string hash = rest.substr(0, d1);
+                int index = std::atoi(rest.substr(d1 + 1, d2 - d1 - 1).c_str());
+                std::string field = rest.substr(d2 + 1);
+                if (index >= 0 && index < 256)
+                {
+                    auto& list = g_cfg.cheats[hash];
+                    if ((size_t)index >= list.size())
+                        list.resize(index + 1);
+                    if (field == "enabled") list[index].enabled = std::atoi(val.c_str()) != 0;
+                    else if (field == "name") list[index].name = val;
+                    else if (field == "code") list[index].code = val;
+                }
+            }
+        }
+        else if (key.rfind("core.", 0) == 0) g_cfg.coreOptions[key.substr(5)] = val;
         else if (key == "windowX") { g_cfg.windowX = std::atoi(val.c_str()); g_cfg.windowSaved = true; }
         else if (key == "windowY") { g_cfg.windowY = std::atoi(val.c_str()); g_cfg.windowSaved = true; }
         else if (key == "windowW") { g_cfg.windowW = std::atoi(val.c_str()); g_cfg.windowSaved = true; }
@@ -761,22 +839,173 @@ static bool fileExists(const std::string& path)
     return attrs != INVALID_FILE_ATTRIBUTES;
 }
 
-static std::string statePathForRom()
+static std::string romKeyForPath(const std::string& rom)
 {
-    return g_emu.romPath() + ".state";
+    uint64_t hash = 1469598103934665603ull;
+    for (unsigned char c : rom)
+    {
+        hash ^= (uint64_t)c;
+        hash *= 1099511628211ull;
+    }
+    char buffer[32] = { 0 };
+    snprintf(buffer, sizeof(buffer), "%016llx", (unsigned long long)hash);
+    return buffer;
 }
 
-static std::string slotStatePathForRom(int slot)
+static void applyCheatsForCurrentRom()
 {
-    return g_emu.romPath() + "." + std::to_string(slot) + ".state";
+    g_emu.clearCheats();
+    if (g_emu.romPath().empty())
+        return;
+    auto it = g_cfg.cheats.find(romKeyForPath(g_emu.romPath()));
+    if (it == g_cfg.cheats.end())
+        return;
+    unsigned index = 0;
+    for (const auto& cheat : it->second)
+    {
+        if (cheat.enabled && !cheat.code.empty())
+            g_emu.setCheat(index++, true, cheat.code);
+    }
+}
+
+static std::string statePathForRomPath(const std::string& rom, int slot)
+{
+    if (rom.empty())
+        return "";
+    if (slot <= 0)
+        return rom + ".state";
+    return rom + "." + std::to_string(slot) + ".state";
+}
+
+static std::string statePathForRom()
+{
+    return statePathForRomPath(g_emu.romPath(), 0);
+}
+
+static std::string statePathForSlot(int slot)
+{
+    return statePathForRomPath(g_emu.romPath(), slot);
+}
+
+static std::string stateThumbPathForRomPath(const std::string& rom, int slot)
+{
+    std::string path = thumbPathForPath(rom);
+    if (path.empty())
+        return "";
+    size_t dot = path.find_last_of('.');
+    if (dot != std::string::npos)
+        path = path.substr(0, dot);
+    path += (slot <= 0) ? ".auto.png" : ".slot" + std::to_string(slot) + ".png";
+    return path;
+}
+
+static void saveStateThumbnail(int slot)
+{
+    if (g_rgba.empty() || g_texW <= 0 || g_texH <= 0 || g_emu.romPath().empty())
+        return;
+    std::string path = stateThumbPathForRomPath(g_emu.romPath(), slot);
+    if (path.empty())
+        return;
+    size_t slash = path.find_last_of("\\/");
+    if (slash != std::string::npos)
+        CreateDirectoryA(path.substr(0, slash).c_str(), nullptr);
+    stbi_write_png(path.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4);
+}
+
+static bool saveStateSlot(int slot)
+{
+    std::string path = statePathForSlot(slot);
+    if (path.empty() || !g_emu.saveState(path))
+        return false;
+    saveStateThumbnail(slot);
+    g_emu.setLastMessage("State saved.");
+    return true;
+}
+
+static bool loadStateSlot(int slot)
+{
+    std::string path = statePathForSlot(slot);
+    if (path.empty() || !fileExists(path) || !g_emu.loadState(path))
+        return false;
+    g_emu.setLastMessage("State loaded.");
+    return true;
+}
+
+static void deleteStateForRomPath(const std::string& rom, int slot)
+{
+    if (rom.empty())
+        return;
+    std::string state = statePathForRomPath(rom, slot);
+    std::string thumb = stateThumbPathForRomPath(rom, slot);
+    std::wstring wstate = utf8ToWide(state);
+    std::wstring wthumb = utf8ToWide(thumb);
+    if (!wstate.empty())
+        DeleteFileW(wstate.c_str());
+    if (!wthumb.empty())
+        DeleteFileW(wthumb.c_str());
+    forgetThumbTexture(thumb);
+}
+
+static std::string stateTimestamp(const std::string& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    std::wstring wide = utf8ToWide(path);
+    if (wide.empty() || !GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &data))
+        return "";
+
+    ULARGE_INTEGER ticks;
+    ticks.LowPart = data.ftLastWriteTime.dwLowDateTime;
+    ticks.HighPart = data.ftLastWriteTime.dwHighDateTime;
+    FILETIME localFileTime{};
+    FileTimeToLocalFileTime(&data.ftLastWriteTime, &localFileTime);
+    SYSTEMTIME systemTime{};
+    FileTimeToSystemTime(&localFileTime, &systemTime);
+
+    char buffer[64] = { 0 };
+    snprintf(buffer, sizeof(buffer), "%04u-%02u-%02u %02u:%02u:%02u",
+             systemTime.wYear, systemTime.wMonth, systemTime.wDay,
+             systemTime.wHour, systemTime.wMinute, systemTime.wSecond);
+    (void)ticks;
+    return buffer;
+}
+
+static unsigned long long stateFileSize(const std::string& path)
+{
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    std::wstring wide = utf8ToWide(path);
+    if (wide.empty() || !GetFileAttributesExW(wide.c_str(), GetFileExInfoStandard, &data))
+        return 0;
+    ULARGE_INTEGER size;
+    size.LowPart = data.nFileSizeLow;
+    size.HighPart = data.nFileSizeHigh;
+    return size.QuadPart;
+}
+
+static bool saveScreenshot()
+{
+    if (g_rgba.empty() || g_texW <= 0 || g_texH <= 0)
+        return false;
+
+    SYSTEMTIME time{};
+    GetLocalTime(&time);
+    char name[96] = { 0 };
+    snprintf(name, sizeof(name), "\\screenshots\\shot-%04u%02u%02u-%02u%02u%02u-%03u.png",
+             time.wYear, time.wMonth, time.wDay, time.wHour, time.wMinute,
+             time.wSecond, time.wMilliseconds);
+    std::string dir = appDir() + "\\screenshots";
+    CreateDirectoryA(dir.c_str(), nullptr);
+    std::string path = appDir() + name;
+    if (!stbi_write_png(path.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4))
+        return false;
+    g_emu.setLastMessage("Screenshot saved: " + path);
+    return true;
 }
 
 static void autoSaveState()
 {
     if (!g_cfg.autoSaveState || !g_emu.gameLoaded())
         return;
-    if (g_emu.saveState(statePathForRom()))
-        g_emu.setLastMessage("State saved.");
+    saveStateSlot(0);
 }
 
 static void loadStateForRom(bool force)
@@ -785,9 +1014,7 @@ static void loadStateForRom(bool force)
         return;
     if (!force && !g_cfg.autoLoadState)
         return;
-    std::string p = statePathForRom();
-    if (fileExists(p) && g_emu.loadState(p))
-        g_emu.setLastMessage("State loaded.");
+    loadStateSlot(0);
 }
 
 static void stopAudio();  // defined in audio section below
@@ -930,6 +1157,77 @@ static std::string openRomDialog(SDL_Window* window)
     return "";
 }
 
+static std::string openFolderDialog(SDL_Window* window, const wchar_t* title)
+{
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    SDL_GetWindowWMInfo(window, &info);
+    HWND hwnd = (info.subsystem == SDL_SYSWM_WINDOWS) ? info.info.win.window : nullptr;
+
+    BROWSEINFOW browse{};
+    browse.hwndOwner = hwnd;
+    browse.lpszTitle = title;
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST idList = SHBrowseForFolderW(&browse);
+    if (!idList)
+        return "";
+
+    wchar_t folder[MAX_PATH] = { 0 };
+    bool ok = SHGetPathFromIDListW(idList, folder) != FALSE;
+    CoTaskMemFree(idList);
+    return ok ? utf16ToUtf8(folder) : "";
+}
+
+static std::string openStateDialog(SDL_Window* window)
+{
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    SDL_GetWindowWMInfo(window, &info);
+    HWND hwnd = (info.subsystem == SDL_SYSWM_WINDOWS) ? info.info.win.window : nullptr;
+
+    wchar_t file[MAX_PATH] = { 0 };
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"MesenMD save state (*.state)\0*.state\0All Files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    return GetOpenFileNameW(&ofn) ? utf16ToUtf8(file) : "";
+}
+
+static std::string saveStateDialog(SDL_Window* window, const std::string& defaultName)
+{
+    SDL_SysWMinfo info{};
+    SDL_VERSION(&info.version);
+    SDL_GetWindowWMInfo(window, &info);
+    HWND hwnd = (info.subsystem == SDL_SYSWM_WINDOWS) ? info.info.win.window : nullptr;
+
+    wchar_t file[MAX_PATH] = { 0 };
+    std::wstring wideName = utf8ToWide(defaultName);
+    if (!wideName.empty())
+        wcsncpy_s(file, MAX_PATH, wideName.c_str(), _TRUNCATE);
+
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"MesenMD save state (*.state)\0*.state\0All Files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"state";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY;
+    return GetSaveFileNameW(&ofn) ? utf16ToUtf8(file) : "";
+}
+
+static bool copyFileTo(const std::string& source, const std::string& destination)
+{
+    std::wstring from = utf8ToWide(source);
+    std::wstring to = utf8ToWide(destination);
+    if (from.empty() || to.empty())
+        return false;
+    return CopyFileW(from.c_str(), to.c_str(), FALSE) != 0;
+}
+
 static void loadRom(const std::string& path, bool resumeState = false)
 {
     if (path.empty())
@@ -946,6 +1244,7 @@ static void loadRom(const std::string& path, bool resumeState = false)
         return;
     }
 
+    applyCheatsForCurrentRom();
     startAudio(g_emu.sampleRate());
     addRecent(path);
     loadStateForRom(resumeState);
@@ -1397,6 +1696,16 @@ static bool modLikeButton(SDL_GameControllerButton b)
            b == SDL_CONTROLLER_BUTTON_RIGHTSTICK;
 }
 
+static void frameStep()
+{
+    if (!g_emu.gameLoaded())
+        return;
+    if (!g_emu.paused())
+        togglePause();
+    if (g_emu.stepFrame())
+        g_emu.setLastMessage("Frame step.");
+}
+
 static void triggerHotkey(int h, int slot = 1)
 {
     bool inGame = g_emu.gameLoaded();
@@ -1404,19 +1713,11 @@ static void triggerHotkey(int h, int slot = 1)
     {
         case HK_SAVE:
             if (inGame)
-            {
-                std::string p = slotStatePathForRom(slot > 0 ? slot : 1);
-                if (g_emu.saveState(p))
-                    g_emu.setLastMessage("State saved.");
-            }
+                saveStateSlot(slot > 0 ? slot : 1);
             break;
         case HK_LOAD:
             if (inGame)
-            {
-                std::string p = slotStatePathForRom(slot > 0 ? slot : 1);
-                if (fileExists(p) && g_emu.loadState(p))
-                    g_emu.setLastMessage("State loaded.");
-            }
+                loadStateSlot(slot > 0 ? slot : 1);
             break;
         case HK_RESET:
             if (inGame) g_emu.reset();
@@ -1433,6 +1734,15 @@ static void triggerHotkey(int h, int slot = 1)
             break;
         case HK_FULLSCREEN:
             toggleFullscreen();
+            break;
+        case HK_FAST_FORWARD:
+            break;
+        case HK_FRAME_STEP:
+            frameStep();
+            break;
+        case HK_SCREENSHOT:
+            if (inGame)
+                saveScreenshot();
             break;
     }
 }
@@ -1462,6 +1772,35 @@ static Uint16 normalizeHotkeyMod(Uint16 mod)
     if (mod & KMOD_ALT)   out |= KMOD_ALT;
     if (mod & KMOD_GUI)   out |= KMOD_GUI;
     return out;
+}
+
+static bool fastForwardHeld()
+{
+    const int h = HK_FAST_FORWARD;
+    if (!g_cfg.hotkeyEnabled[h])
+        return false;
+
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    Uint16 mods = normalizeHotkeyMod(SDL_GetModState());
+    for (int k = 0; k < g_cfg.hotkeyKeyCount[h]; ++k)
+    {
+        const HotkeyKey& hk = g_cfg.hotkeyKeys[h][k];
+        if (hk.scancode != SDL_SCANCODE_UNKNOWN && keys[hk.scancode] &&
+            hotkeyKeyMatches(mods, hk.mod))
+            return true;
+    }
+
+    if (g_cfg.hotkeyButton[h] == SDL_CONTROLLER_BUTTON_INVALID)
+        return false;
+    for (const Pad& pad : g_pads)
+    {
+        if (!pad.gc || !SDL_GameControllerGetButton(pad.gc, g_cfg.hotkeyButton[h]))
+            continue;
+        if (g_cfg.hotkeyMod[h] == SDL_CONTROLLER_BUTTON_INVALID ||
+            SDL_GameControllerGetButton(pad.gc, g_cfg.hotkeyMod[h]))
+            return true;
+    }
+    return false;
 }
 
 static bool handleKeyboardHotkey(SDL_Scancode sc, Uint16 mod)
@@ -1594,17 +1933,30 @@ static void drawMainMenu()
                     togglePause();
                 if (ImGui::MenuItem(tr("Reset", "重置"), "F12"))
                     g_emu.reset();
+                if (ImGui::MenuItem(tr("Frame Step", "逐帧"), "N"))
+                    frameStep();
+                if (ImGui::MenuItem(tr("Take Screenshot", "截图"), "P"))
+                    saveScreenshot();
+                if (ImGui::BeginMenu(tr("Fast-forward speed", "快进速度")))
+                {
+                    int previous = g_cfg.fastForwardSpeed;
+                    if (ImGui::RadioButton("2x", g_cfg.fastForwardSpeed == 2)) g_cfg.fastForwardSpeed = 2;
+                    if (ImGui::RadioButton("4x", g_cfg.fastForwardSpeed == 4)) g_cfg.fastForwardSpeed = 4;
+                    if (ImGui::RadioButton("8x", g_cfg.fastForwardSpeed == 8)) g_cfg.fastForwardSpeed = 8;
+                    if (ImGui::RadioButton(tr("Unlimited", "不限"), g_cfg.fastForwardSpeed == 0)) g_cfg.fastForwardSpeed = 0;
+                    if (g_cfg.fastForwardSpeed != previous)
+                        saveConfig();
+                    ImGui::EndMenu();
+                }
                 ImGui::Separator();
-                if (ImGui::MenuItem(tr("Save State", "保存状态"), nullptr))
-                {
-                    if (g_emu.saveState(statePathForRom()))
-                        g_emu.setLastMessage("State saved.");
-                }
-                if (ImGui::MenuItem(tr("Load State", "加载状态"), nullptr))
-                {
-                    if (fileExists(statePathForRom()) && g_emu.loadState(statePathForRom()))
-                        g_emu.setLastMessage("State loaded.");
-                }
+                if (ImGui::MenuItem(tr("Save State (Auto Slot)", "保存状态（自动槽）"), nullptr))
+                    saveStateSlot(0);
+                if (ImGui::MenuItem(tr("Load State (Auto Slot)", "加载状态（自动槽）"), nullptr))
+                    loadStateSlot(0);
+                if (ImGui::MenuItem(tr("State Manager...", "状态管理器...")))
+                    g_showStates = true;
+                if (ImGui::MenuItem(tr("Cheats...", "金手指...")))
+                    g_showCheats = true;
                 ImGui::Separator();
                 ImGui::TextDisabled(tr("State slots:", "状态槽："));
                 ImGui::SameLine();
@@ -1629,6 +1981,9 @@ static void drawMainMenu()
         {
             if (ImGui::MenuItem(tr("Video...", "视频..."))) g_showVideo = true;
             if (ImGui::MenuItem(tr("Input...", "输入..."))) g_showInput = true;
+            if (ImGui::MenuItem(tr("System...", "系统..."))) g_showSystem = true;
+            if (ImGui::MenuItem(tr("Core Options...", "核心选项..."))) g_showCoreOptions = true;
+            ImGui::Separator();
             if (ImGui::BeginMenu(tr("Theme", "主题")))
             {
                 int prev = g_cfg.theme;
@@ -1688,6 +2043,8 @@ static void drawStatusBar()
         ImGui::TextUnformatted(tr("No game loaded", "未加载游戏"));
     if (g_emu.paused())
         ImGui::SameLine(), ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), tr("[PAUSED]", "[暂停]"));
+    if (g_emu.gameLoaded() && !g_emu.paused() && fastForwardHeld())
+        ImGui::SameLine(), ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), tr("[FAST]", "[快进]"));
     ImGui::SameLine();
     ImGui::TextUnformatted(g_emu.lastMessage().c_str());
     ImGui::End();
@@ -1707,8 +2064,8 @@ static void drawVideoSettings()
             saveConfig();
         if (g_cfg.maskEnabled)
         {
-            ImGui::TextDisabled(tr("Shows a bundled black Mega Drive bezel around the game.",
-                                   "用 MD 主机插画填充两侧黑边。"));
+            ImGui::TextDisabled(tr("Draws a responsive built-in Mega Drive bezel around the game.",
+                                   "使用内置矢量 MD 边框填充两侧，随窗口自适应。"));
         }
         ImGui::Separator();
         ImGui::Checkbox(tr("Bilinear when no filter", "无滤镜时使用双线性"), &g_cfg.filterBilinear);
@@ -1722,6 +2079,446 @@ static void drawVideoSettings()
             saveConfig();
         }
         ImGui::TextDisabled(tr("Changes apply immediately.", "更改立即生效。"));
+        ImGui::End();
+    }
+}
+
+static void drawSystemSettings()
+{
+    if (!g_showSystem) return;
+    ImGui::SetNextWindowSize(ImVec2(560, 380), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(tr("System", "系统"), &g_showSystem))
+    {
+        ImGui::TextUnformatted(tr("System / BIOS directory", "系统 / BIOS 目录"));
+        ImGui::TextWrapped("%s", resolvedSystemDirectory().c_str());
+        if (ImGui::Button(tr("Browse...", "浏览...")))
+        {
+            std::string path = openFolderDialog(g_window, L"Select BIOS / system directory");
+            if (!path.empty())
+            {
+                g_cfg.systemDirectory = path;
+                applyEmulatorSettings();
+                saveConfig();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Use default", "使用默认")))
+        {
+            g_cfg.systemDirectory.clear();
+            applyEmulatorSettings();
+            saveConfig();
+        }
+
+        ImGui::Separator();
+        ImGui::TextUnformatted(tr("Save directory", "存档目录"));
+        ImGui::TextWrapped("%s", resolvedSaveDirectory().c_str());
+        if (ImGui::Button(tr("Browse...", "浏览...")))
+        {
+            std::string path = openFolderDialog(g_window, L"Select save directory");
+            if (!path.empty())
+            {
+                g_cfg.saveDirectory = path;
+                applyEmulatorSettings();
+                saveConfig();
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Use default", "使用默认")))
+        {
+            g_cfg.saveDirectory.clear();
+            applyEmulatorSettings();
+            saveConfig();
+        }
+
+        ImGui::Separator();
+        int previousRegion = g_cfg.region;
+        ImGui::TextUnformatted(tr("Region", "区域"));
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(180);
+        ImGui::Combo("##region", &g_cfg.region, "Auto\0NTSC-U\0PAL\0NTSC-J\0");
+        if (g_cfg.region != previousRegion)
+        {
+            applyEmulatorSettings();
+            saveConfig();
+        }
+
+        if (ImGui::Checkbox(tr("Use system BIOS / boot ROM", "使用系统 BIOS / 启动 ROM"), &g_cfg.useBios))
+        {
+            applyEmulatorSettings();
+            saveConfig();
+        }
+
+        ImGui::Separator();
+        ImGui::TextDisabled(tr("BIOS filenames: bios_MD.bin, bios.gg, bios_E.sms, bios_U.sms, bios_J.sms, bios_CD_E.bin, bios_CD_U.bin, bios_CD_J.bin",
+                               "BIOS 文件名：bios_MD.bin、bios.gg、bios_E.sms、bios_U.sms、bios_J.sms、bios_CD_E.bin、bios_CD_U.bin、bios_CD_J.bin"));
+        ImGui::TextDisabled(tr("Directory and BIOS changes take effect when the ROM is next loaded.",
+                               "目录和 BIOS 变更会在下次加载 ROM 时生效。"));
+        ImGui::End();
+    }
+}
+
+static void drawCoreOptions()
+{
+    if (!g_showCoreOptions) return;
+    ImGui::SetNextWindowSize(ImVec2(620, 520), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(tr("Core Options", "核心选项"), &g_showCoreOptions))
+    {
+        const auto& definitions = g_emu.coreOptionDefinitions();
+        if (definitions.empty())
+        {
+            ImGui::TextDisabled(tr("No core options reported by the loaded core.",
+                                   "当前核心没有报告可配置选项。"));
+            ImGui::End();
+            return;
+        }
+
+        if (ImGui::Button(tr("Reset to core defaults", "恢复核心默认值")))
+        {
+            g_emu.clearCoreOptionValues();
+            g_cfg.coreOptions.clear();
+            applyEmulatorSettings();
+            saveConfig();
+        }
+        ImGui::SameLine();
+        ImGui::TextDisabled(tr("Changing options applies immediately where the core supports it.",
+                               "核心支持时，选项变更会立即生效。"));
+
+        std::vector<std::string> categories;
+        for (const auto& option : definitions)
+        {
+            if (!option.visible)
+                continue;
+            if (option.key == "genesis_plus_gx_region_detect" ||
+                option.key == "genesis_plus_gx_bios")
+                continue;
+            if (std::find(categories.begin(), categories.end(), option.categoryKey) == categories.end())
+                categories.push_back(option.categoryKey);
+        }
+
+        for (size_t c = 0; c < categories.size(); ++c)
+        {
+            const std::string category = categories[c];
+            std::string heading = category.empty()
+                ? tr("General", "常规") : category;
+            ImGui::PushID((int)c);
+            if (ImGui::CollapsingHeader(heading.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                for (size_t i = 0; i < definitions.size(); ++i)
+                {
+                    const auto& option = definitions[i];
+                    if (!option.visible || option.categoryKey != category)
+                        continue;
+                    if (option.key == "genesis_plus_gx_region_detect" ||
+                        option.key == "genesis_plus_gx_bios")
+                        continue;
+
+                    std::string current;
+                    auto selected = g_cfg.coreOptions.find(option.key);
+                    if (selected != g_cfg.coreOptions.end())
+                        current = selected->second;
+                    else
+                        current = option.defaultValue;
+
+                    std::string currentLabel = current;
+                    for (const auto& value : option.values)
+                    {
+                        if (value.value == current)
+                        {
+                            currentLabel = value.label;
+                            break;
+                        }
+                    }
+
+                    ImGui::PushID((int)i);
+                    ImGui::TextUnformatted(option.label.c_str());
+                    ImGui::SameLine(250.0f);
+                    ImGui::SetNextItemWidth(-1.0f);
+                    if (ImGui::BeginCombo("##value", currentLabel.c_str()))
+                    {
+                        for (const auto& value : option.values)
+                        {
+                            bool isSelected = value.value == current;
+                            if (ImGui::Selectable(value.label.c_str(), isSelected))
+                            {
+                                g_emu.setCoreOption(option.key, value.value);
+                                g_cfg.coreOptions[option.key] = value.value;
+                                saveConfig();
+                            }
+                            if (isSelected)
+                                ImGui::SetItemDefaultFocus();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (!option.description.empty() && ImGui::IsItemHovered())
+                        ImGui::SetTooltip("%s", option.description.c_str());
+                    ImGui::PopID();
+                }
+            }
+            ImGui::PopID();
+        }
+        ImGui::End();
+    }
+}
+
+static void drawCheats()
+{
+    if (!g_showCheats) return;
+    ImGui::SetNextWindowSize(ImVec2(700, 540), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(tr("Cheats", "金手指"), &g_showCheats))
+    {
+        if (!g_emu.gameLoaded())
+        {
+            ImGui::TextDisabled(tr("Load a game to manage cheats.", "加载游戏后才能管理金手指。"));
+            ImGui::End();
+            return;
+        }
+
+        ImGui::TextWrapped("%s", g_emu.romPath().c_str());
+        ImGui::TextDisabled(tr("Game Genie: XXXX-XXXX    PAR/patch: XXXXXX:XXXX    Join multiple codes with +",
+                               "Game Genie：XXXX-XXXX    PAR/补丁：XXXXXX:XXXX    多个代码用 + 连接"));
+        ImGui::Separator();
+
+        static bool deleteAllPending = false;
+        std::string romKey = romKeyForPath(g_emu.romPath());
+        auto& list = g_cfg.cheats[romKey];
+        bool changed = false;
+        int deleteIndex = -1;
+
+        ImGui::InputTextWithHint("##cheatname", tr("Name (optional)", "名称（可选）"),
+                                 g_cheatName, IM_ARRAYSIZE(g_cheatName));
+        ImGui::SetNextItemWidth(-120.0f);
+        ImGui::InputTextWithHint("##cheatcode", tr("Cheat code", "金手指代码"),
+                                 g_cheatCode, IM_ARRAYSIZE(g_cheatCode));
+        ImGui::SameLine();
+        bool canAdd = g_cheatCode[0] != '\0';
+        if (!canAdd) ImGui::BeginDisabled();
+        if (ImGui::Button(tr("Add", "添加")))
+        {
+            std::string code = g_cheatCode;
+            size_t begin = code.find_first_not_of(" \t\r\n");
+            size_t end = code.find_last_not_of(" \t\r\n");
+            code = (begin == std::string::npos) ? std::string() : code.substr(begin, end - begin + 1);
+            if (!code.empty())
+            {
+                std::string name = g_cheatName;
+                begin = name.find_first_not_of(" \t\r\n");
+                end = name.find_last_not_of(" \t\r\n");
+                name = (begin == std::string::npos) ? std::string() : name.substr(begin, end - begin + 1);
+                Config::CheatEntry entry;
+                entry.name = name.empty() ? code : name;
+                entry.code = code;
+                entry.enabled = true;
+                list.push_back(entry);
+                g_cheatName[0] = '\0';
+                g_cheatCode[0] = '\0';
+                changed = true;
+            }
+        }
+        if (!canAdd) ImGui::EndDisabled();
+
+        ImGui::Separator();
+        if (list.empty())
+        {
+            ImGui::TextDisabled(tr("No cheats saved for this game yet.", "该游戏还没有保存任何金手指。"));
+        }
+        else
+        {
+            if (ImGui::Button(tr("Disable All", "全部禁用")))
+            {
+                for (auto& cheat : list)
+                    cheat.enabled = false;
+                changed = true;
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Delete All", "全部删除")))
+                deleteAllPending = true;
+
+            if (ImGui::BeginTable("cheat_table", 3,
+                                  ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                                  ImGuiTableFlags_BordersInnerV, ImVec2(0, 0)))
+            {
+                ImGui::TableSetupColumn(tr("On", "启用"), ImGuiTableColumnFlags_WidthFixed, 48.0f);
+                ImGui::TableSetupColumn(tr("Cheat", "金手指"), ImGuiTableColumnFlags_WidthStretch);
+                ImGui::TableSetupColumn(tr("Actions", "操作"), ImGuiTableColumnFlags_WidthFixed, 80.0f);
+                ImGui::TableHeadersRow();
+
+                for (size_t i = 0; i < list.size(); ++i)
+                {
+                    Config::CheatEntry& cheat = list[i];
+                    ImGui::TableNextRow();
+                    ImGui::PushID((int)i);
+
+                    ImGui::TableSetColumnIndex(0);
+                    if (ImGui::Checkbox("##enabled", &cheat.enabled))
+                        changed = true;
+
+                    ImGui::TableSetColumnIndex(1);
+                    ImGui::TextUnformatted(cheat.name.c_str());
+                    ImGui::TextDisabled("%s", cheat.code.c_str());
+
+                    ImGui::TableSetColumnIndex(2);
+                    if (ImGui::Button(tr("Delete", "删除")))
+                        deleteIndex = (int)i;
+                    ImGui::PopID();
+                }
+                ImGui::EndTable();
+            }
+        }
+
+        if (deleteIndex >= 0)
+        {
+            list.erase(list.begin() + deleteIndex);
+            changed = true;
+        }
+
+        if (deleteAllPending)
+            ImGui::OpenPopup(tr("Delete All Cheats", "删除全部金手指"));
+        if (ImGui::BeginPopupModal(tr("Delete All Cheats", "删除全部金手指"), nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::Text(tr("Delete every cheat saved for this game?", "确定删除该游戏的全部金手指？"));
+            ImGui::Separator();
+            if (ImGui::Button(tr("Delete", "删除")))
+            {
+                list.clear();
+                deleteAllPending = false;
+                changed = true;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Cancel", "取消")))
+            {
+                deleteAllPending = false;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
+
+        if (changed)
+        {
+            applyCheatsForCurrentRom();
+            saveConfig();
+            g_emu.setLastMessage("Cheats updated.");
+        }
+
+        ImGui::End();
+    }
+}
+
+static void drawStateManager()
+{
+    if (!g_showStates) return;
+    ImGui::SetNextWindowSize(ImVec2(760, 620), ImGuiCond_FirstUseEver);
+    if (ImGui::Begin(tr("State Manager", "状态管理器"), &g_showStates))
+    {
+        if (!g_emu.gameLoaded())
+        {
+            ImGui::TextDisabled(tr("Load a game to manage save states.", "加载游戏后才能管理存档状态。"));
+            ImGui::End();
+            return;
+        }
+
+        ImGui::TextWrapped("%s", g_emu.romPath().c_str());
+        ImGui::TextDisabled(tr("Auto = rom.state; slots 1-10 = rom.N.state", "自动 = rom.state；槽位 1-10 = rom.N.state"));
+        ImGui::Separator();
+
+        if (ImGui::BeginTable("state_table", 4,
+                              ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_RowBg |
+                              ImGuiTableFlags_BordersInnerV, ImVec2(0, 0)))
+        {
+            ImGui::TableSetupColumn(tr("Slot", "槽位"), ImGuiTableColumnFlags_WidthFixed, 80.0f);
+            ImGui::TableSetupColumn(tr("Snapshot", "快照"), ImGuiTableColumnFlags_WidthFixed, 160.0f);
+            ImGui::TableSetupColumn(tr("Saved", "保存时间"), ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn(tr("Actions", "操作"), ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableHeadersRow();
+
+            for (int slot = 0; slot <= 10; ++slot)
+            {
+                std::string path = statePathForRomPath(g_emu.romPath(), slot);
+                bool exists = fileExists(path);
+                ImGui::TableNextRow();
+
+                ImGui::TableSetColumnIndex(0);
+                if (slot == 0)
+                    ImGui::TextUnformatted(tr("Auto", "自动"));
+                else
+                    ImGui::Text(tr("Slot %d", "槽位 %d"), slot);
+
+                ImGui::TableSetColumnIndex(1);
+                std::string thumbPath = stateThumbPathForRomPath(g_emu.romPath(), slot);
+                GLuint thumb = exists ? getThumbTexture(thumbPath) : 0;
+                if (thumb)
+                    ImGui::Image((ImTextureID)(intptr_t)thumb, ImVec2(140.0f, 98.0f));
+                else
+                    ImGui::TextDisabled(tr("No snapshot", "无快照"));
+
+                ImGui::TableSetColumnIndex(2);
+                if (exists)
+                {
+                    ImGui::TextUnformatted(stateTimestamp(path).c_str());
+                    ImGui::TextDisabled("%.1f KiB", (double)stateFileSize(path) / 1024.0);
+                }
+                else
+                {
+                    ImGui::TextDisabled(tr("Empty", "空"));
+                }
+
+                ImGui::TableSetColumnIndex(3);
+                ImGui::PushID(slot);
+                if (ImGui::Button(tr("Save", "保存")))
+                    saveStateSlot(slot);
+                ImGui::SameLine();
+                if (ImGui::Button(tr("Load", "加载")))
+                {
+                    if (!loadStateSlot(slot))
+                        g_emu.setLastMessage("State slot is empty.");
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(tr("Export...", "导出...")))
+                {
+                    std::string target = saveStateDialog(g_window, "mesenmd-slot.state");
+                    if (!target.empty() && copyFileTo(path, target))
+                        g_emu.setLastMessage("State exported.");
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(tr("Import...", "导入...")))
+                {
+                    std::string source = openStateDialog(g_window);
+                    if (!source.empty() && copyFileTo(source, path))
+                    {
+                        forgetThumbTexture(thumbPath);
+                        g_emu.setLastMessage("State imported.");
+                    }
+                }
+                ImGui::SameLine();
+                if (ImGui::Button(tr("Delete", "删除")))
+                    g_stateDeletePending = slot;
+                ImGui::PopID();
+            }
+            ImGui::EndTable();
+        }
+
+        if (g_stateDeletePending >= 0)
+            ImGui::OpenPopup(tr("Delete State", "删除状态"));
+        if (ImGui::BeginPopupModal(tr("Delete State", "删除状态"), nullptr,
+                                   ImGuiWindowFlags_AlwaysAutoResize))
+        {
+            ImGui::Text(tr("Delete slot %d for this game?", "确定删除该游戏的槽位 %d？"), g_stateDeletePending);
+            ImGui::Separator();
+            if (ImGui::Button(tr("Delete", "删除")))
+            {
+                deleteStateForRomPath(g_emu.romPath(), g_stateDeletePending);
+                g_stateDeletePending = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button(tr("Cancel", "取消")))
+            {
+                g_stateDeletePending = -1;
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::EndPopup();
+        }
         ImGui::End();
     }
 }
@@ -2160,8 +2957,8 @@ static void drawAbout()
             ShellExecuteA(nullptr, "open", MESENMD_REPO_URL, nullptr, nullptr, SW_SHOWNORMAL);
 
         ImGui::Separator();
-        ImGui::TextWrapped(tr("GPLv3 license. Intended for legally owned ROMs only.",
-                              "GPLv3 许可。仅用于合法拥有的 ROM。"));
+        ImGui::TextWrapped(tr("Genesis Plus GX core license: see LICENSE-Genesis-Plus-GX.txt. Intended for legally owned ROMs only.",
+                              "Genesis Plus GX 核心许可：见 LICENSE-Genesis-Plus-GX.txt。仅用于合法拥有的 ROM。"));
         ImGui::End();
     }
 }
@@ -2178,6 +2975,41 @@ static std::string appDir()
     if (pos != std::string::npos)
         dir = dir.substr(0, pos);
     return dir;
+}
+
+static std::string resolvedSystemDirectory()
+{
+    return g_cfg.systemDirectory.empty() ? appDir() + "\\system" : g_cfg.systemDirectory;
+}
+
+static std::string resolvedSaveDirectory()
+{
+    return g_cfg.saveDirectory.empty() ? appDir() + "\\saves" : g_cfg.saveDirectory;
+}
+
+static void applyEmulatorSettings()
+{
+    const std::string systemDir = resolvedSystemDirectory();
+    const std::string saveDir = resolvedSaveDirectory();
+    CreateDirectoryA(systemDir.c_str(), nullptr);
+    CreateDirectoryA(saveDir.c_str(), nullptr);
+
+    g_emu.setSystemDirectory(systemDir);
+    g_emu.setSaveDirectory(saveDir);
+
+    static const char* regions[] = { "auto", "ntsc-u", "pal", "ntsc-j" };
+    int region = g_cfg.region;
+    if (region < 0 || region > 3) region = 0;
+    g_emu.setCoreOption("genesis_plus_gx_region_detect", regions[region]);
+    g_emu.setCoreOption("genesis_plus_gx_bios", g_cfg.useBios ? "enabled" : "disabled");
+
+    for (const auto& kv : g_cfg.coreOptions)
+    {
+        if (kv.first == "genesis_plus_gx_region_detect" ||
+            kv.first == "genesis_plus_gx_bios")
+            continue;
+        g_emu.setCoreOption(kv.first, kv.second);
+    }
 }
 
 static std::string thumbPathForPath(const std::string& rom)
@@ -2214,6 +3046,16 @@ static void saveThumbnail()
 
 static std::map<std::string, GLuint> g_thumbCache;
 
+static void forgetThumbTexture(const std::string& path)
+{
+    auto it = g_thumbCache.find(path);
+    if (it == g_thumbCache.end())
+        return;
+    if (it->second)
+        glDeleteTextures(1, &it->second);
+    g_thumbCache.erase(it);
+}
+
 static GLuint getThumbTexture(const std::string& path)
 {
     if (path.empty()) return 0;
@@ -2246,23 +3088,9 @@ static void deleteRecentSnapshot(const std::string& path)
     std::wstring wthumb = utf8ToWide(tpath);
     if (!wthumb.empty())
         DeleteFileW(wthumb.c_str());
-    auto tc = g_thumbCache.find(tpath);
-    if (tc != g_thumbCache.end())
-    {
-        if (tc->second)
-            glDeleteTextures(1, &tc->second);
-        g_thumbCache.erase(tc);
-    }
-
-    std::wstring wstate = utf8ToWide(path + ".state");
-    if (!wstate.empty())
-        DeleteFileW(wstate.c_str());
-    for (int slot = 1; slot <= 10; ++slot)
-    {
-        std::wstring wslot = utf8ToWide(path + "." + std::to_string(slot) + ".state");
-        if (!wslot.empty())
-            DeleteFileW(wslot.c_str());
-    }
+    forgetThumbTexture(tpath);
+    for (int slot = 0; slot <= 10; ++slot)
+        deleteStateForRomPath(path, slot);
 
     saveConfig();
 }
@@ -2369,56 +3197,43 @@ static void drawHomePage()
         return;
     }
 
-    const float gap = 14.0f;
-    const float aspect = 0.652f;
-    const float headerH = 22.0f;
-    const float nameH = 40.0f;
-    const float minCardW = 100.0f;
+    const float gap = 16.0f;
+    const float aspect = 0.70f;          // native 320x224 thumbnails
+    const float headerH = 20.0f;
+    const float nameH = 44.0f;
+    const float targetCardW = 232.0f;
+    const float maxCardW = 280.0f;
     int count = (int)g_cfg.recentGames.size();
 
     float gridAvailX = avail.x;
     float gridAvailY = avail.y - topReserve;
     if (gridAvailY < 40.0f) gridAvailY = 40.0f;
 
-    int cols = 1;
-    float cardW = 0.0f;
-    for (int c = 1; c <= count; ++c)
-    {
-        float w = (gridAvailX - (c - 1) * gap) / c;
-        if (w < minCardW) continue;
-        int r = (count + c - 1) / c;
-        float cardH = headerH + w * aspect + nameH;
-        float gridH = r * cardH + (r - 1) * gap;
-        if (gridH <= gridAvailY + 1.0f && w > cardW)
-        {
-            cols = c;
-            cardW = w;
-        }
-    }
-    if (cardW <= 0.0f)
-    {
-        cols = 1;
-        cardW = gridAvailX - 2.0f * gap;
-        float cardH = headerH + cardW * aspect + nameH;
-        if (cardH > gridAvailY)
-            cardW *= (gridAvailY / cardH);
-        if (cardW < minCardW) cardW = minCardW;
-    }
+    // Fixed card footprint: columns depend only on window width, never on how
+    // many recent games exist. Adding or removing a game no longer resizes the
+    // whole grid or makes thumbnails jump around.
+    int cols = (int)((gridAvailX + gap) / (targetCardW + gap));
+    if (cols < 1) cols = 1;
+    if (cols > 6) cols = 6;
+    float cardW = (gridAvailX - (cols - 1) * gap) / cols;
+    if (cardW > maxCardW) cardW = maxCardW;
 
-    float imgH = cardW * aspect;
+    float cardInnerW = cardW - 2.0f * padX - 2.0f * fpX;
+    if (cardInnerW < 40.0f) cardInnerW = cardW;
+    float imgH = cardInnerW * aspect;
     float cardH = headerH + imgH + nameH;
     int rows = (count + cols - 1) / cols;
-    float contentW = cols * cardW + (cols - 1) * gap;
     float gridH = rows * cardH + (rows - 1) * gap;
-    float startX = (gridAvailX - contentW) * 0.5f;
-    float startY = topReserve + (gridAvailY - gridH) * 0.5f;
-    if (startX < 0.0f) startX = 0.0f;
+    float startY = (gridH <= gridAvailY)
+        ? topReserve + (gridAvailY - gridH) * 0.5f
+        : topReserve;
     if (startY < 0.0f) startY = 0.0f;
 
     if (g_homeIndex >= count) g_homeIndex = count - 1;
     if (g_homeIndex < 0) g_homeIndex = 0;
 
-    bool overlayOpen = g_showVideo || g_showInput || g_showAbout;
+    bool overlayOpen = g_showVideo || g_showInput || g_showSystem ||
+                       g_showCoreOptions || g_showStates || g_showCheats || g_showAbout;
     std::string clicked;
     std::string deleted;
     bool navMoved = false;
@@ -2446,7 +3261,7 @@ static void drawHomePage()
             deleted = g_cfg.recentGames[g_homeIndex];
     }
 
-    ImGui::BeginChild("##homeScroll", ImVec2(0, 0), false, ImGuiWindowFlags_NoScrollbar);
+    ImGui::BeginChild("##homeScroll", ImVec2(0, 0), false, 0);
 
     float imgW = cardW - 2.0f * padX - 2.0f * fpX;
     if (imgW <= 0.0f) imgW = cardW - 2.0f * fpX;
@@ -2455,12 +3270,20 @@ static void drawHomePage()
 
     int col = 0;
     float rowY = startY;
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildBorderSize, 1.0f);
     for (size_t i = 0; i < g_cfg.recentGames.size(); ++i)
     {
         const std::string& path = g_cfg.recentGames[i];
         bool selected = (int)i == g_homeIndex;
         if (col == 0)
-            ImGui::SetCursorPos(ImVec2(startX, rowY));
+        {
+            int rowCount = std::min(cols, count - (int)i);
+            float rowW = rowCount * cardW + (rowCount - 1) * gap;
+            float rowStartX = (gridAvailX - rowW) * 0.5f;
+            if (rowStartX < 0.0f) rowStartX = 0.0f;
+            ImGui::SetCursorPos(ImVec2(rowStartX, rowY));
+        }
         else
             ImGui::SameLine(0, gap);
         col++;
@@ -2471,18 +3294,25 @@ static void drawHomePage()
 
         if (selected && navMoved)
             ImGui::SetScrollHereY(0.5f);
+        ImU32 defaultCardBg = (g_lastAppliedDark == 1) ? IM_COL32(20, 22, 27, 255) : IM_COL32(244, 245, 247, 255);
+        ImU32 selectedCardBg = (g_lastAppliedDark == 1) ? IM_COL32(27, 30, 37, 255) : IM_COL32(252, 249, 241, 255);
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, selected ? selectedCardBg : defaultCardBg);
         if (selected)
             ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.95f, 0.62f, 0.15f, 1.0f));
         ImGui::BeginChild(("##card" + std::to_string(i)).c_str(), ImVec2(cardW, cardH), true,
                           ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
 
-        ImGui::SetCursorPos(ImVec2(cardW - 30, 2));
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.7f));
-        ImGui::PushStyleColor(ImGuiCol_Text, (g_lastAppliedDark == 1) ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.10f, 0.10f, 0.12f, 1.0f));
-        if (ImGui::Button(("x##del" + std::to_string(i)).c_str(), ImVec2(26, 18)))
-            deleted = path;
-        ImGui::PopStyleColor(3);
+        bool cardHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows);
+        if (selected || cardHovered)
+        {
+            ImGui::SetCursorPos(ImVec2(cardW - 28, 2));
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.7f));
+            ImGui::PushStyleColor(ImGuiCol_Text, (g_lastAppliedDark == 1) ? ImVec4(1.0f, 1.0f, 1.0f, 1.0f) : ImVec4(0.10f, 0.10f, 0.12f, 1.0f));
+            if (ImGui::Button(("x##del" + std::to_string(i)).c_str(), ImVec2(24, 18)))
+                deleted = path;
+            ImGui::PopStyleColor(3);
+        }
 
         GLuint tex = getThumbTexture(thumbPathForPath(path));
         ImGui::SetCursorPos(ImVec2(imgX, headerH));
@@ -2506,6 +3336,7 @@ static void drawHomePage()
         ImGui::SetCursorPos(ImVec2(4, headerH + imgH + 10));
         ImGui::TextWrapped("%s", name.c_str());
         ImGui::EndChild();
+        ImGui::PopStyleColor(1); // ChildBg
         if (selected)
             ImGui::PopStyleColor(1);
 
@@ -2515,6 +3346,7 @@ static void drawHomePage()
             rowY += cardH + gap;
         }
     }
+    ImGui::PopStyleVar(2);
     ImGui::EndChild();
 
     if (!overlayOpen)
@@ -2537,18 +3369,18 @@ struct MaskColors
 static MaskColors maskColors(int type)
 {
     bool dark = (g_lastAppliedDark == 1);
-    ImU32 body  = dark ? IM_COL32(120, 125, 135, 82) : IM_COL32(55, 60, 70, 78);
-    ImU32 top   = dark ? IM_COL32(190, 195, 205, 105) : IM_COL32(100, 105, 115, 92);
-    ImU32 slot  = dark ? IM_COL32(12, 12, 16, 135) : IM_COL32(12, 12, 16, 115);
-    ImU32 text  = dark ? IM_COL32(255, 255, 255, 100) : IM_COL32(0, 0, 0, 100);
-    ImU32 glow  = dark ? IM_COL32(255, 255, 255, 7) : IM_COL32(0, 0, 0, 6);
-    ImU32 panel = dark ? IM_COL32(255, 255, 255, 7) : IM_COL32(0, 0, 0, 6);
+    ImU32 body  = dark ? IM_COL32(15, 17, 22, 175) : IM_COL32(25, 27, 33, 180);
+    ImU32 top   = dark ? IM_COL32(54, 59, 70, 190) : IM_COL32(72, 77, 88, 195);
+    ImU32 slot  = dark ? IM_COL32(4, 5, 8, 235) : IM_COL32(8, 9, 12, 235);
+    ImU32 text  = dark ? IM_COL32(236, 241, 250, 180) : IM_COL32(225, 230, 240, 170);
+    ImU32 glow  = dark ? IM_COL32(255, 255, 255, 10) : IM_COL32(0, 0, 0, 8);
+    ImU32 panel = dark ? IM_COL32(255, 255, 255, 9) : IM_COL32(0, 0, 0, 7);
     ImU32 accent;
     switch (type)
     {
-        case 1:  accent = IM_COL32(70, 130, 220, 125); break;
-        case 2:  accent = IM_COL32(150, 90, 220, 125); break;
-        default: accent = IM_COL32(210, 70, 70, 125); break;
+        case 1:  accent = IM_COL32(76, 146, 236, 230); break;
+        case 2:  accent = IM_COL32(162, 104, 232, 230); break;
+        default: accent = IM_COL32(226, 76, 76, 230); break;
     }
     return { body, top, slot, accent, text, glow, panel };
 }
@@ -2560,19 +3392,24 @@ static void drawMdConsole(ImDrawList* dl, ImVec2 center, float w, int type)
     ImVec2 p0(center.x - w * 0.5f, center.y - h * 0.5f);
     ImVec2 p1(center.x + w * 0.5f, center.y + h * 0.5f);
     float rounding = h * 0.14f;
+    ImU32 outline = IM_COL32(230, 236, 248, 78);
 
-    dl->AddCircleFilled(center, w * 0.62f, c.glow, 48);
+    dl->AddRectFilled(ImVec2(p0.x + 3.0f, p0.y + 5.0f),
+                      ImVec2(p1.x + 3.0f, p1.y + 5.0f), IM_COL32(0, 0, 0, 70), rounding);
     dl->AddRectFilled(p0, p1, c.body, rounding);
+    dl->AddRect(p0, p1, outline, rounding, 0, 1.0f);
 
     ImVec2 t0(p0.x + w * 0.04f, p0.y + h * 0.05f);
-    ImVec2 t1(p1.x - w * 0.04f, p0.y + h * 0.24f);
+    ImVec2 t1(p1.x - w * 0.04f, p0.y + h * 0.26f);
     dl->AddRectFilled(t0, t1, c.top, rounding * 0.7f);
+    dl->AddRect(t0, t1, outline, rounding * 0.7f, 0, 1.0f);
 
     float slotW = w * 0.34f;
     float slotH = h * 0.16f;
     ImVec2 s0(center.x - slotW * 0.5f, p0.y + h * 0.08f);
     ImVec2 s1(center.x + slotW * 0.5f, s0.y + slotH);
     dl->AddRectFilled(s0, s1, c.slot, 3.0f);
+    dl->AddRect(s0, s1, outline, 3.0f, 0, 1.0f);
 
     ImVec2 c0(center.x - slotW * 0.42f, p0.y - h * 0.16f);
     ImVec2 c1(center.x + slotW * 0.42f, p0.y + h * 0.05f);
@@ -2585,15 +3422,8 @@ static void drawMdConsole(ImDrawList* dl, ImVec2 center, float w, int type)
     float r = h * 0.09f;
     ImVec2 pc(p1.x - w * 0.10f, p0.y + h * 0.55f);
     dl->AddCircle(pc, r, c.top, 16, 2.0f);
+    dl->AddCircleFilled(pc, r * 0.34f, c.accent, 16);
 
-    ImFont* font = ImGui::GetFont();
-    if (font)
-    {
-        const char* label = (type == 2) ? "GENESIS" : (type == 1 ? "MD 2" : "16-BIT");
-        float fs = h * 0.16f;
-        ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, label);
-        dl->AddText(font, fs, ImVec2(center.x - ts.x * 0.5f, p1.y - h * 0.05f - ts.y), c.text, label);
-    }
 }
 
 static void drawMdController(ImDrawList* dl, ImVec2 center, float w, int type)
@@ -2603,13 +3433,17 @@ static void drawMdController(ImDrawList* dl, ImVec2 center, float w, int type)
     ImVec2 p0(center.x - w * 0.5f, center.y - h * 0.5f);
     ImVec2 p1(center.x + w * 0.5f, center.y + h * 0.5f);
     float rounding = h * 0.24f;
+    ImU32 outline = IM_COL32(230, 236, 248, 78);
 
-    dl->AddCircleFilled(center, w * 0.58f, c.glow, 48);
+    dl->AddRectFilled(ImVec2(p0.x + 3.0f, p0.y + 5.0f),
+                      ImVec2(p1.x + 3.0f, p1.y + 5.0f), IM_COL32(0, 0, 0, 70), rounding);
     dl->AddRectFilled(p0, p1, c.body, rounding);
+    dl->AddRect(p0, p1, outline, rounding, 0, 1.0f);
 
     ImVec2 t0(p0.x + w * 0.06f, p0.y + h * 0.10f);
     ImVec2 t1(p1.x - w * 0.06f, p0.y + h * 0.22f);
     dl->AddRectFilled(t0, t1, c.top, rounding * 0.5f);
+    dl->AddRect(t0, t1, outline, rounding * 0.5f, 0, 1.0f);
 
     float dp = w * 0.24f;
     ImVec2 dc(center.x - w * 0.24f, center.y + h * 0.06f);
@@ -2626,31 +3460,26 @@ static void drawMdController(ImDrawList* dl, ImVec2 center, float w, int type)
 
     dl->AddCircleFilled(ImVec2(center.x, center.y - h * 0.30f), br * 0.7f, c.top, 12);
 
-    dl->AddBezierCubic(ImVec2(center.x - w * 0.10f, p0.y),
-                       ImVec2(center.x - w * 0.30f, p0.y - h * 0.55f),
-                       ImVec2(center.x - w * 0.05f, p0.y - h * 0.85f),
-                       ImVec2(center.x + w * 0.10f, p0.y - h * 1.10f),
-                       c.top, 2.0f);
 }
 
-static GLuint getMaskTexture()
+static void drawSideCaption(ImDrawList* dl, float cx, float y, float w,
+                            const char* title, const char* subtitle)
 {
-    if (!g_maskTex)
-    {
-        std::string p = assetPath("mask_md.png");
-        int w = 0, h = 0, ch = 0;
-        unsigned char* data = stbi_load(p.c_str(), &w, &h, &ch, 4);
-        if (data)
-        {
-            glGenTextures(1, &g_maskTex);
-            glBindTexture(GL_TEXTURE_2D, g_maskTex);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, data);
-            stbi_image_free(data);
-        }
-    }
-    return g_maskTex;
+    ImFont* font = ImGui::GetFont();
+    if (!font)
+        return;
+    MaskColors c = maskColors(g_cfg.maskType);
+    float fs = std::max(15.0f, std::min(25.0f, w * 0.095f));
+    float ss = std::max(10.0f, fs * 0.52f);
+    ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, title);
+    ImVec2 us = font->CalcTextSizeA(ss, FLT_MAX, 0.0f, subtitle);
+    float lineW = std::min(w * 0.56f, 170.0f);
+    dl->AddLine(ImVec2(cx - lineW * 0.5f, y - 12.0f),
+                ImVec2(cx + lineW * 0.5f, y - 12.0f),
+                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, 105), 1.2f);
+    dl->AddText(font, fs, ImVec2(cx - ts.x * 0.5f, y), c.text, title);
+    dl->AddText(font, ss, ImVec2(cx - us.x * 0.5f, y + ts.y + 7.0f),
+                IM_COL32(200, 206, 220, 105), subtitle);
 }
 
 static void drawSideMask(const ImVec2& winPos, const ImVec2& winSize,
@@ -2658,49 +3487,90 @@ static void drawSideMask(const ImVec2& winPos, const ImVec2& winSize,
 {
     float leftW = gamePos.x - winPos.x;
     float rightW = (winPos.x + winSize.x) - (gamePos.x + gameSize.x);
-    if (leftW < 70.0f && rightW < 70.0f)
+    if (leftW < 90.0f && rightW < 90.0f)
         return;
 
     ImDrawList* dl = ImGui::GetWindowDrawList();
     if (!dl)
         return;
 
-    // Ready-made black MD console overlay (RetroArch bezel): draw it as a
-    // full-window backdrop and let the game image sit inside its play area.
-    if (getMaskTexture())
-    {
-        ImU32 bg = (g_lastAppliedDark == 1) ? IM_COL32(6, 8, 10, 255) : IM_COL32(14, 14, 16, 255);
-        dl->AddRectFilled(winPos, ImVec2(winPos.x + winSize.x, winPos.y + winSize.y), bg, 0.0f);
-
-        dl->AddImage((ImTextureID)(intptr_t)g_maskTex, winPos,
-                     ImVec2(winPos.x + winSize.x, winPos.y + winSize.y),
-                     ImVec2(0, 0), ImVec2(1, 1), IM_COL32(255, 255, 255, 255));
-        return;
-    }
-
+    const bool dark = (g_lastAppliedDark == 1);
     MaskColors c = maskColors(g_cfg.maskType);
-    float top = winPos.y;
-    float bottom = winPos.y + winSize.y;
-    float centerY = top + (bottom - top) * 0.5f;
+    ImVec2 topRight(winPos.x + winSize.x, winPos.y);
+    ImVec2 bottomLeft(winPos.x, winPos.y + winSize.y);
+    ImVec2 bottomRight(winPos.x + winSize.x, winPos.y + winSize.y);
 
-    if (leftW >= 70.0f)
+    ImU32 bgTop = dark ? IM_COL32(10, 12, 16, 255) : IM_COL32(30, 32, 38, 255);
+    ImU32 bgBottom = dark ? IM_COL32(3, 4, 7, 255) : IM_COL32(17, 18, 23, 255);
+    dl->AddRectFilledMultiColor(winPos, bottomRight, bgTop, bgTop, bgBottom, bgBottom);
+
+    const float frameGap = 9.0f;
+    ImVec2 g0(gamePos.x - frameGap, gamePos.y - frameGap);
+    ImVec2 g1(gamePos.x + gameSize.x + frameGap, gamePos.y + gameSize.y + frameGap);
+    ImU32 glowCol = (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 26 : 18);
+    dl->AddRect(ImVec2(g0.x - 7.0f, g0.y - 7.0f), ImVec2(g1.x + 7.0f, g1.y + 7.0f),
+                glowCol, 15.0f, 0, 3.0f);
+    dl->AddRect(ImVec2(g0.x - 3.0f, g0.y - 3.0f), ImVec2(g1.x + 3.0f, g1.y + 3.0f),
+                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 38 : 26), 12.0f, 0, 1.5f);
+    dl->AddRectFilled(ImVec2(g0.x - 3.0f, g0.y - 3.0f),
+                      ImVec2(g1.x + 3.0f, g1.y + 3.0f), IM_COL32(0, 0, 0, dark ? 150 : 90), 13.0f);
+    dl->AddRect(g0, g1, IM_COL32(255, 255, 255, dark ? 18 : 26), 10.0f, 0, 1.0f);
+    dl->AddRect(ImVec2(g0.x - 1.0f, g0.y - 1.0f), ImVec2(g1.x + 1.0f, g1.y + 1.0f),
+                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 110 : 80), 11.0f, 0, 1.0f);
+
+    float top = winPos.y;
+    float bottom = bottomRight.y;
+    float centerY = top + (bottom - top) * 0.5f;
+    ImU32 panel = dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10);
+    ImU32 panelBorder = dark ? IM_COL32(255, 255, 255, 18) : IM_COL32(0, 0, 0, 12);
+    ImU32 grid = dark ? IM_COL32(255, 255, 255, 6) : IM_COL32(0, 0, 0, 5);
+
+    if (leftW >= 90.0f)
     {
-        ImVec2 b0(winPos.x + 6.0f, top + 6.0f);
-        ImVec2 b1(gamePos.x - 6.0f, bottom - 6.0f);
+        ImVec2 b0(winPos.x + 8.0f, top + 8.0f);
+        ImVec2 b1(gamePos.x - frameGap - 4.0f, bottom - 8.0f);
         if (b1.x > b0.x && b1.y > b0.y)
-            dl->AddRectFilled(b0, b1, c.panel, 12.0f);
-        float cw = std::min(leftW * 0.78f, 300.0f);
-        drawMdConsole(dl, ImVec2(winPos.x + leftW * 0.5f, centerY), cw, g_cfg.maskType);
+        {
+            dl->AddRectFilled(b0, b1, panel, 14.0f);
+            dl->AddRect(b0, b1, panelBorder, 14.0f, 0, 1.0f);
+            for (float x = b0.x + 34.0f; x < b1.x; x += 46.0f)
+                dl->AddLine(ImVec2(x, b0.y + 12.0f), ImVec2(x, b1.y - 12.0f), grid, 1.0f);
+            dl->AddLine(ImVec2(b1.x - 1.0f, b0.y + 14.0f), ImVec2(b1.x - 1.0f, b1.y - 14.0f),
+                        (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 62 : 46), 1.5f);
+        }
+        float cw = std::min(leftW * 0.92f, 340.0f);
+        if (cw > 110.0f)
+        {
+            float leftCx = winPos.x + leftW * 0.5f;
+            drawMdConsole(dl, ImVec2(leftCx, centerY - 24.0f), cw, g_cfg.maskType);
+            const char* title = (g_cfg.maskType == 2) ? "GENESIS"
+                              : (g_cfg.maskType == 1 ? "MEGA DRIVE 2" : "MEGA DRIVE");
+            float capY = std::min(centerY + 104.0f, bottom - 78.0f);
+            drawSideCaption(dl, leftCx, capY, leftW, title, "16-BIT CONSOLE");
+        }
     }
 
-    if (rightW >= 70.0f)
+    if (rightW >= 90.0f)
     {
-        ImVec2 b0(gamePos.x + gameSize.x + 6.0f, top + 6.0f);
-        ImVec2 b1(winPos.x + winSize.x - 6.0f, bottom - 6.0f);
+        ImVec2 b0(gamePos.x + gameSize.x + frameGap + 4.0f, top + 8.0f);
+        ImVec2 b1(winPos.x + winSize.x - 8.0f, bottom - 8.0f);
         if (b1.x > b0.x && b1.y > b0.y)
-            dl->AddRectFilled(b0, b1, c.panel, 12.0f);
-        float cw = std::min(rightW * 0.70f, 220.0f);
-        drawMdController(dl, ImVec2(gamePos.x + gameSize.x + rightW * 0.5f, centerY), cw, g_cfg.maskType);
+        {
+            dl->AddRectFilled(b0, b1, panel, 14.0f);
+            dl->AddRect(b0, b1, panelBorder, 14.0f, 0, 1.0f);
+            for (float x = b1.x - 34.0f; x > b0.x; x -= 46.0f)
+                dl->AddLine(ImVec2(x, b0.y + 12.0f), ImVec2(x, b1.y - 12.0f), grid, 1.0f);
+            dl->AddLine(ImVec2(b0.x + 1.0f, b0.y + 14.0f), ImVec2(b0.x + 1.0f, b1.y - 14.0f),
+                        (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 62 : 46), 1.5f);
+        }
+        float cw = std::min(rightW * 0.86f, 300.0f);
+        if (cw > 110.0f)
+        {
+            float rightCx = gamePos.x + gameSize.x + rightW * 0.5f;
+            drawMdController(dl, ImVec2(rightCx, centerY - 24.0f), cw, g_cfg.maskType);
+            float capY = std::min(centerY + 112.0f, bottom - 78.0f);
+            drawSideCaption(dl, rightCx, capY, rightW, "CONTROL PAD", "3 BUTTON");
+        }
     }
 }
 
@@ -2915,9 +3785,14 @@ static void handleEvent(const SDL_Event& e)
                 g_padRebindReady = false;
             }
             else if (sc == SDL_SCANCODE_ESCAPE &&
-                     (g_showInput || g_showVideo || g_showAbout))
+                     (g_showInput || g_showVideo || g_showSystem ||
+                      g_showCoreOptions || g_showStates || g_showCheats || g_showAbout))
             {
-                if (g_showInput) g_showInput = false;
+                if (g_showCheats) g_showCheats = false;
+                else if (g_showStates) g_showStates = false;
+                else if (g_showCoreOptions) g_showCoreOptions = false;
+                else if (g_showSystem) g_showSystem = false;
+                else if (g_showInput) g_showInput = false;
                 else if (g_showVideo) g_showVideo = false;
                 else if (g_showAbout) g_showAbout = false;
             }
@@ -2983,6 +3858,7 @@ int main(int argc, char** argv)
 
     populateScancodeNames();
     loadConfig();
+    applyEmulatorSettings();
     size_t recentCount = g_cfg.recentGames.size();
     g_cfg.recentGames.erase(
         std::remove_if(g_cfg.recentGames.begin(), g_cfg.recentGames.end(),
@@ -3136,9 +4012,19 @@ int main(int argc, char** argv)
         updateInput();
         pollPadRebind();
         if (g_emu.gameLoaded())
-            g_emu.runFrame();
+        {
+            bool fastForward = !g_emu.paused() && fastForwardHeld();
+            int frameCount = 1;
+            if (fastForward)
+            {
+                frameCount = (g_cfg.fastForwardSpeed <= 0)
+                    ? 16 : std::max(1, std::min(16, g_cfg.fastForwardSpeed));
+            }
+            for (int i = 0; i < frameCount; ++i)
+                g_emu.runFrame();
+        }
 
-        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused())
+        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused() && !fastForwardHeld())
         {
             const std::vector<int16_t>& aq = g_emu.audioQueue();
             if (!aq.empty())
@@ -3174,6 +4060,10 @@ int main(int argc, char** argv)
         drawStatusBar();
         drawVideoSettings();
         drawInputSettings();
+        drawSystemSettings();
+        drawCoreOptions();
+        drawCheats();
+        drawStateManager();
         drawAbout();
 
         if (g_rebindAction >= 0 || g_rebindPadAction >= 0)
@@ -3201,7 +4091,7 @@ int main(int argc, char** argv)
         SDL_GL_SwapWindow(g_window);
 
         // Pace emulation to ~real-time using audio queue occupancy.
-        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused())
+        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused() && !fastForwardHeld())
         {
             double rate = g_emu.sampleRate();
             int maxBytes = (int)(rate * 0.20 * 2 * 2); // 200ms of stereo S16
@@ -3217,15 +4107,19 @@ int main(int argc, char** argv)
         Uint64 end = SDL_GetPerformanceCounter();
         double elapsedMs = (double)(end - frameStart) * 1000.0 / (double)perfFreq;
         double targetMs = g_emu.gameLoaded() ? (1000.0 / (g_emu.fps() > 0 ? g_emu.fps() : 60.0)) : 16.67;
+        if (g_emu.gameLoaded() && !g_emu.paused() && fastForwardHeld())
+        {
+            if (g_cfg.fastForwardSpeed <= 0)
+                targetMs = 0.0;
+            else
+                targetMs /= std::max(1, g_cfg.fastForwardSpeed);
+        }
         if (elapsedMs < targetMs)
             SDL_Delay((Uint32)(targetMs - elapsedMs));
     }
 
     if (g_tex)
         glDeleteTextures(1, &g_tex);
-    if (g_maskTex)
-        glDeleteTextures(1, &g_maskTex);
-
     videoFiltersShutdown();
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();

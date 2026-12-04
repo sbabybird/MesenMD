@@ -1,0 +1,47 @@
+MesenMD Third-Party Notices
+===========================
+
+This file must be distributed with every MesenMD binary package.
+
+1. Genesis Plus GX (libretro core)
+----------------------------------
+Files: genesis_plus_gx_libretro.dll
+Source: https://github.com/libretro/Genesis-Plus-GX
+License: custom non-commercial license (see LICENSE-Genesis-Plus-GX.txt)
+
+Summary of key conditions:
+- Redistributions may not be sold and may not be used in a commercial
+  product or activity.
+- Redistributions modified from the original source must include the
+  complete source code for the core and all components needed to build it.
+- The copyright notice, condition list and disclaimer must be reproduced
+  in documentation and/or other materials provided with the distribution.
+
+The complete license text is in LICENSE-Genesis-Plus-GX.txt.
+
+2. Dear ImGui
+-------------
+Files: compiled into MesenMD.exe
+Source: https://github.com/ocornut/imgui
+License: MIT (see LICENSE-ImGui.txt)
+
+3. SDL2
+-------
+Files: SDL2.dll, compiled into MesenMD.exe
+Source: https://github.com/libsdl-org/SDL
+License: zlib (see LICENSE-SDL2.txt)
+
+4. stb
+------
+Files: compiled into MesenMD.exe
+Source: https://github.com/nothings/stb
+License: public domain / MIT (see third_party/stb)
+
+5. MinGW-w64 runtime
+--------------------
+Files: libwinpthread-1.dll, statically linked GCC/libstdc++ runtime
+Source: https://www.mingw-w64.org/
+License: MinGW-w64 runtime terms and the applicable GCC runtime library
+exception.
+
+Only use ROM and BIOS files that you legally own.

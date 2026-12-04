@@ -4,6 +4,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <fstream>
+#include <utility>
 
 
 static std::wstring utf8ToWide(const std::string& s)
@@ -48,6 +49,11 @@ static bool writeFileAtomic(const std::string& path, const void* data, size_t si
 
 Emulator* g_emulator = nullptr;
 
+static std::string cstr(const char* value)
+{
+    return value ? value : "";
+}
+
 struct Emulator::CoreApi
 {
     HMODULE module = nullptr;
@@ -74,6 +80,8 @@ struct Emulator::CoreApi
     unsigned (*get_region)() = nullptr;
     void*    (*get_memory_data)(unsigned) = nullptr;
     size_t   (*get_memory_size)(unsigned) = nullptr;
+    void     (*cheat_reset)() = nullptr;
+    void     (*cheat_set)(unsigned, bool, const char*) = nullptr;
 };
 
 Emulator::Emulator()
@@ -124,6 +132,8 @@ bool Emulator::loadCore(const std::string& dllPath)
     RESOLVE(get_region,                "retro_get_region");
     RESOLVE(get_memory_data,           "retro_get_memory_data");
     RESOLVE(get_memory_size,           "retro_get_memory_size");
+    RESOLVE(cheat_reset,               "retro_cheat_reset");
+    RESOLVE(cheat_set,                 "retro_cheat_set");
     #undef RESOLVE
 
     api->set_environment(&Emulator::environmentCallback);
@@ -138,6 +148,107 @@ bool Emulator::loadCore(const std::string& dllPath)
     api_ = std::move(api);
     coreLoaded_ = true;
     return true;
+}
+
+void Emulator::setCoreOption(const std::string& key, const std::string& value)
+{
+    if (key.empty())
+        return;
+    auto it = coreOptionValues_.find(key);
+    if (it != coreOptionValues_.end() && it->second == value)
+        return;
+    coreOptionValues_[key] = value;
+    coreOptionsDirty_ = true;
+}
+
+void Emulator::clearCoreOptionValues()
+{
+    if (coreOptionValues_.empty())
+        return;
+    coreOptionValues_.clear();
+    coreOptionsDirty_ = true;
+}
+
+void Emulator::addCoreOption(const std::string& key,
+                             const std::string& label,
+                             const std::string& description,
+                             const std::string& categoryKey,
+                             const std::string& categoryLabel,
+                             const std::string& defaultValue,
+                             const std::vector<CoreOptionValue>& values)
+{
+    if (key.empty() || values.empty())
+        return;
+    for (const auto& existing : coreOptionDefinitions_)
+        if (existing.key == key)
+            return;
+
+    CoreOption option;
+    option.key = key;
+    option.label = label.empty() ? key : label;
+    option.description = description;
+    option.categoryKey = categoryKey;
+    option.categoryLabel = categoryLabel.empty() ? categoryKey : categoryLabel;
+    option.defaultValue = defaultValue.empty() ? values.front().value : defaultValue;
+    option.values = values;
+    coreOptionDefinitions_.push_back(std::move(option));
+}
+
+void Emulator::parseCoreOptionsV2(const retro_core_options_v2* options)
+{
+    if (!options || !options->definitions)
+        return;
+
+    std::map<std::string, std::string> categories;
+    if (options->categories)
+    {
+        for (const retro_core_option_v2_category* category = options->categories;
+             category->key; ++category)
+            categories[cstr(category->key)] = cstr(category->desc);
+    }
+
+    for (const retro_core_option_v2_definition* def = options->definitions;
+         def->key; ++def)
+    {
+        const std::string categoryKey = cstr(def->category_key);
+        const std::string categoryLabel = categories.count(categoryKey)
+            ? categories[categoryKey] : categoryKey;
+        const std::string label = cstr(def->desc_categorized).empty()
+            ? cstr(def->desc) : cstr(def->desc_categorized);
+        std::string description = cstr(def->info_categorized).empty()
+            ? cstr(def->info) : cstr(def->info_categorized);
+
+        std::vector<CoreOptionValue> values;
+        for (const retro_core_option_value* value = def->values; value->value; ++value)
+        {
+            CoreOptionValue item;
+            item.value = cstr(value->value);
+            item.label = cstr(value->label).empty() ? item.value : cstr(value->label);
+            values.push_back(std::move(item));
+        }
+        addCoreOption(cstr(def->key), label, description, categoryKey, categoryLabel,
+                      cstr(def->default_value), values);
+    }
+}
+
+void Emulator::parseCoreOptionsV1(const retro_core_option_definition* options)
+{
+    if (!options)
+        return;
+
+    for (const retro_core_option_definition* def = options; def->key; ++def)
+    {
+        std::vector<CoreOptionValue> values;
+        for (const retro_core_option_value* value = def->values; value->value; ++value)
+        {
+            CoreOptionValue item;
+            item.value = cstr(value->value);
+            item.label = cstr(value->label).empty() ? item.value : cstr(value->label);
+            values.push_back(std::move(item));
+        }
+        addCoreOption(cstr(def->key), cstr(def->desc), cstr(def->info), "", "",
+                      cstr(def->default_value), values);
+    }
 }
 
 void Emulator::unloadCore()
@@ -204,12 +315,25 @@ void Emulator::unloadGame()
     {
         saveSram(romPath_ + ".srm");
         sramInitial_.clear();
+        clearCheats();
         api_->unload_game();
     }
     gameLoaded_ = false;
     romPath_.clear();
     videoFrame_.clear();
     videoWidth_ = videoHeight_ = 0;
+}
+
+void Emulator::clearCheats()
+{
+    if (coreLoaded_ && api_ && api_->cheat_reset)
+        api_->cheat_reset();
+}
+
+void Emulator::setCheat(unsigned index, bool enabled, const std::string& code)
+{
+    if (coreLoaded_ && api_ && api_->cheat_set && !code.empty())
+        api_->cheat_set(index, enabled, code.c_str());
 }
 
 void Emulator::runFrame()
@@ -220,6 +344,17 @@ void Emulator::runFrame()
     running_ = true;
     api_->run();
     running_ = false;
+}
+
+bool Emulator::stepFrame()
+{
+    if (!coreLoaded_ || !gameLoaded_)
+        return false;
+    audioQueue_.clear();
+    running_ = true;
+    api_->run();
+    running_ = false;
+    return true;
 }
 
 void Emulator::reset()
@@ -447,25 +582,145 @@ bool Emulator::handleEnvironment(unsigned cmd, void* data)
             return true;
         }
 
-        case RETRO_ENVIRONMENT_GET_VARIABLE:
-        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
         case RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY:
+        {
+            if (systemDirectory_.empty() || !data)
+                return false;
+            *(const char**)data = systemDirectory_.c_str();
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY:
+        {
+            if (saveDirectory_.empty() || !data)
+                return false;
+            *(const char**)data = saveDirectory_.c_str();
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION:
+        {
+            if (data)
+                *(unsigned*)data = 2;
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2:
+        {
+            coreOptionDefinitions_.clear();
+            parseCoreOptionsV2((const retro_core_options_v2*)data);
+            return !coreOptionDefinitions_.empty();
+        }
+
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_V2_INTL:
+        {
+            const auto* intl = (const retro_core_options_v2_intl*)data;
+            coreOptionDefinitions_.clear();
+            if (intl)
+                parseCoreOptionsV2(intl->us);
+            return !coreOptionDefinitions_.empty();
+        }
+
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
+        {
+            coreOptionDefinitions_.clear();
+            parseCoreOptionsV1((const retro_core_option_definition*)data);
+            return !coreOptionDefinitions_.empty();
+        }
+
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
+        {
+            const auto* intl = (const retro_core_options_intl*)data;
+            coreOptionDefinitions_.clear();
+            if (intl)
+                parseCoreOptionsV1(intl->us);
+            return !coreOptionDefinitions_.empty();
+        }
+
+        case RETRO_ENVIRONMENT_GET_VARIABLE:
+        {
+            auto* var = (retro_variable*)data;
+            if (!var || !var->key)
+                return false;
+
+            const CoreOption* definition = nullptr;
+            for (const auto& option : coreOptionDefinitions_)
+                if (option.key == var->key)
+                {
+                    definition = &option;
+                    break;
+                }
+
+            auto selected = coreOptionValues_.find(var->key);
+            if (selected != coreOptionValues_.end())
+            {
+                var->value = selected->second.c_str();
+                return true;
+            }
+            if (definition && !definition->defaultValue.empty())
+            {
+                var->value = definition->defaultValue.c_str();
+                return true;
+            }
+            var->value = nullptr;
+            return false;
+        }
+
+        case RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE:
+        {
+            if (data)
+                *(bool*)data = coreOptionsDirty_;
+            coreOptionsDirty_ = false;
+            return true;
+        }
+
+        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
+        {
+            const auto* display = (const retro_core_option_display*)data;
+            if (!display || !display->key)
+                return false;
+            for (auto& option : coreOptionDefinitions_)
+                if (option.key == display->key)
+                {
+                    option.visible = display->visible;
+                    return true;
+                }
+            return false;
+        }
+
         case RETRO_ENVIRONMENT_GET_CAN_DUPE:
+        {
+            if (data)
+                *(bool*)data = true;
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_GET_OVERSCAN:
+        {
+            if (data)
+                *(bool*)data = false;
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_GET_FASTFORWARDING:
+        {
+            if (data)
+                *(bool*)data = false;
+            return true;
+        }
+
         case RETRO_ENVIRONMENT_SET_AUDIO_BUFFER_STATUS_CALLBACK:
         case RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS:
         case RETRO_ENVIRONMENT_SET_CONTROLLER_INFO:
-        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS:
-        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_INTL:
-        case RETRO_ENVIRONMENT_SET_CORE_OPTIONS_DISPLAY:
         case RETRO_ENVIRONMENT_SET_PERFORMANCE_LEVEL:
         case RETRO_ENVIRONMENT_SET_ROTATION:
         case RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME:
         case RETRO_ENVIRONMENT_SET_SERIALIZATION_QUIRKS:
+            return true;
+
         case RETRO_ENVIRONMENT_SET_HW_RENDER:
+            return false;
+
         default:
             return false;
     }

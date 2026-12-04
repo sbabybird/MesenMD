@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <map>
 
 #if defined(_WIN32)
 #  include <windows.h>
@@ -15,6 +16,24 @@
 class Emulator
 {
 public:
+    struct CoreOptionValue
+    {
+        std::string value;
+        std::string label;
+    };
+
+    struct CoreOption
+    {
+        std::string key;
+        std::string label;
+        std::string description;
+        std::string categoryKey;
+        std::string categoryLabel;
+        std::string defaultValue;
+        std::vector<CoreOptionValue> values;
+        bool visible = true;
+    };
+
     Emulator();
     ~Emulator();
 
@@ -33,7 +52,16 @@ public:
     void setPaused(bool value) { paused_ = value; }
     bool paused() const { return paused_; }
 
+    void setSystemDirectory(const std::string& path) { systemDirectory_ = path; }
+    void setSaveDirectory(const std::string& path) { saveDirectory_ = path; }
+    void setCoreOption(const std::string& key, const std::string& value);
+    void clearCoreOptionValues();
+
+    const std::vector<CoreOption>& coreOptionDefinitions() const { return coreOptionDefinitions_; }
+    const std::map<std::string, std::string>& coreOptionValues() const { return coreOptionValues_; }
+
     void runFrame();
+    bool stepFrame();
     void reset();
 
     bool saveState(const std::string& path);
@@ -42,6 +70,9 @@ public:
     bool loadSram(const std::string& path);
     size_t saveStateSize();
     const std::string& romPath() const { return romPath_; }
+
+    void clearCheats();
+    void setCheat(unsigned index, bool enabled, const std::string& code);
 
     const std::vector<uint8_t>& videoFrame() const { return videoFrame_; }
     unsigned videoWidth()  const { return videoWidth_; }
@@ -92,6 +123,12 @@ private:
     std::string lastMessage_;
     std::vector<uint8_t> sramInitial_;
 
+    std::string systemDirectory_;
+    std::string saveDirectory_;
+    std::vector<CoreOption> coreOptionDefinitions_;
+    std::map<std::string, std::string> coreOptionValues_;
+    bool coreOptionsDirty_ = false;
+
     static bool environmentCallback(unsigned cmd, void* data);
     static void videoRefreshCallback(const void* data, unsigned width, unsigned height, size_t pitch);
     static void audioSampleCallback(int16_t left, int16_t right);
@@ -101,6 +138,15 @@ private:
     static void logCallback(enum retro_log_level level, const char* fmt, ...);
 
     bool handleEnvironment(unsigned cmd, void* data);
+    void parseCoreOptionsV2(const retro_core_options_v2* options);
+    void parseCoreOptionsV1(const retro_core_option_definition* options);
+    void addCoreOption(const std::string& key,
+                       const std::string& label,
+                       const std::string& description,
+                       const std::string& categoryKey,
+                       const std::string& categoryLabel,
+                       const std::string& defaultValue,
+                       const std::vector<CoreOptionValue>& values);
     void captureSramInitial();
     void handleVideoRefresh(const void* data, unsigned width, unsigned height, size_t pitch);
     void handleAudioSample(int16_t left, int16_t right);
