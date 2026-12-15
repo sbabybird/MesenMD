@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.1"
+#define MESENMD_VERSION "1.3.2"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -368,6 +368,8 @@ static std::string appDir();
 static SDL_Window*   g_window   = nullptr;
 static SDL_GLContext g_glContext= nullptr;
 static SDL_AudioDeviceID g_audioDev = 0;
+static int  g_audioRate = 0;
+static bool g_audioRunning = false;
 
 static GLuint g_tex = 0;
 static int g_texW = 0, g_texH = 0;
@@ -839,6 +841,70 @@ static bool fileExists(const std::string& path)
     return attrs != INVALID_FILE_ATTRIBUTES;
 }
 
+static bool pathIsAbsolute(const std::string& path)
+{
+    if (path.empty())
+        return false;
+    if (path[0] == '\\' || path[0] == '/')
+        return true;
+    return path.size() >= 3 &&
+           ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) &&
+           path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+}
+
+static std::string absolutePath(const std::string& path)
+{
+    if (path.empty())
+        return "";
+    std::wstring wide = utf8ToWide(path);
+    if (wide.empty())
+        return path;
+
+    DWORD needed = GetFullPathNameW(wide.c_str(), 0, nullptr, nullptr);
+    if (needed == 0)
+        return path;
+    std::wstring full(needed + 1, L'\0');
+    DWORD length = GetFullPathNameW(wide.c_str(), (DWORD)full.size(), &full[0], nullptr);
+    if (length == 0 || length >= full.size())
+        return path;
+    full.resize(length);
+
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, full.c_str(), (int)full.size(),
+                                      nullptr, 0, nullptr, nullptr);
+    if (utf8Len <= 0)
+        return path;
+    std::string result(static_cast<size_t>(utf8Len), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, full.c_str(), (int)full.size(),
+                        &result[0], utf8Len, nullptr, nullptr);
+    return result;
+}
+
+static std::string resolveRomPath(const std::string& path)
+{
+    if (path.empty())
+        return "";
+
+    std::string direct = absolutePath(path);
+    if (!pathIsAbsolute(path) && !fileExists(direct))
+    {
+        // Older configs may contain paths relative to the executable even when
+        // the process was launched from another working directory.
+        std::string fromApp = absolutePath(appDir() + "\\" + path);
+        if (fileExists(fromApp))
+            return fromApp;
+    }
+    return direct;
+}
+
+static bool samePath(const std::string& a, const std::string& b)
+{
+    std::wstring wa = utf8ToWide(a);
+    std::wstring wb = utf8ToWide(b);
+    if (wa.empty() || wb.empty())
+        return a == b;
+    return lstrcmpiW(wa.c_str(), wb.c_str()) == 0;
+}
+
 static std::string romKeyForPath(const std::string& rom)
 {
     uint64_t hash = 1469598103934665603ull;
@@ -909,7 +975,8 @@ static void saveStateThumbnail(int slot)
     size_t slash = path.find_last_of("\\/");
     if (slash != std::string::npos)
         CreateDirectoryA(path.substr(0, slash).c_str(), nullptr);
-    stbi_write_png(path.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4);
+    if (stbi_write_png(path.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4))
+        forgetThumbTexture(path);
 }
 
 static bool saveStateSlot(int slot)
@@ -1014,7 +1081,8 @@ static void loadStateForRom(bool force)
         return;
     if (!force && !g_cfg.autoLoadState)
         return;
-    loadStateSlot(0);
+    if (!loadStateSlot(0))
+        g_emu.setLastMessage("Snapshot unavailable; starting from a fresh state.");
 }
 
 static void stopAudio();  // defined in audio section below
@@ -1033,10 +1101,11 @@ static void closeGame()
     saveSession();
     g_emu.unloadGame();
     stopAudio();
-    if (g_cfg.fullscreen)
+    if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP)
     {
         SDL_SetWindowFullscreen(g_window, 0);
         g_cfg.fullscreen = false;
+        SDL_GL_SwapWindow(g_window);
         saveConfig();
     }
     SDL_SetWindowTitle(g_window, "MesenMD");
@@ -1045,6 +1114,65 @@ static void closeGame()
 // ---------------------------------------------------------------------------
 // Audio queue helpers
 // ---------------------------------------------------------------------------
+static constexpr int kAudioTargetMs = 50;
+
+static size_t audioTargetBytes()
+{
+    if (g_audioRate <= 0)
+        return 0;
+    return (size_t)((double)g_audioRate * (kAudioTargetMs / 1000.0) * 2 * sizeof(int16_t));
+}
+
+static void queueEmulatorAudio()
+{
+    if (!g_audioDev)
+        return;
+    const std::vector<int16_t>& samples = g_emu.audioQueue();
+    if (!samples.empty())
+        SDL_QueueAudio(g_audioDev, samples.data(), samples.size() * sizeof(int16_t));
+}
+
+static void suspendAudio()
+{
+    if (!g_audioDev || !g_audioRunning)
+        return;
+    SDL_PauseAudioDevice(g_audioDev, 1);
+    SDL_ClearQueuedAudio(g_audioDev);
+    g_audioRunning = false;
+}
+
+static void resumeAudio()
+{
+    if (!g_audioDev || g_audioRunning || !g_emu.gameLoaded() || g_emu.paused())
+        return;
+
+    // Fill the device with a few frames before unpausing. SDL's queue API
+    // consumes fixed-size chunks, so starting with only one frame queued can
+    // underrun every callback and produce subtle clicks/pitch instability.
+    SDL_PauseAudioDevice(g_audioDev, 1);
+    SDL_ClearQueuedAudio(g_audioDev);
+    size_t target = audioTargetBytes();
+    for (int i = 0; i < 8 && SDL_GetQueuedAudioSize(g_audioDev) < target; ++i)
+    {
+        g_emu.runFrame();
+        queueEmulatorAudio();
+    }
+    SDL_PauseAudioDevice(g_audioDev, 0);
+    g_audioRunning = true;
+}
+
+static void pumpAudio()
+{
+    if (!g_audioDev || !g_audioRunning || g_emu.paused())
+        return;
+    size_t target = audioTargetBytes();
+    for (int i = 0; i < 8 && SDL_GetQueuedAudioSize(g_audioDev) < target; ++i)
+    {
+        g_emu.runFrame();
+        queueEmulatorAudio();
+    }
+}
+
 static bool startAudio(double sampleRate)
 {
     if (!g_cfg.audioEnabled) return false;
@@ -1056,7 +1184,12 @@ static bool startAudio(double sampleRate)
     want.callback = nullptr;
     g_audioDev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
     if (g_audioDev)
-        SDL_PauseAudioDevice(g_audioDev, 0);
+    {
+        g_audioRate = have.freq > 0 ? have.freq : want.freq;
+        // Keep the device paused until resumeAudio() has prefilled the queue.
+        SDL_PauseAudioDevice(g_audioDev, 1);
+        g_audioRunning = false;
+    }
     return g_audioDev != 0;
 }
 
@@ -1067,6 +1200,8 @@ static void stopAudio()
         SDL_CloseAudioDevice(g_audioDev);
         g_audioDev = 0;
     }
+    g_audioRate = 0;
+    g_audioRunning = false;
 }
 
 static void togglePause()
@@ -1079,12 +1214,11 @@ static void togglePause()
     {
         if (nowPaused)
         {
-            SDL_PauseAudioDevice(g_audioDev, 1);
-            SDL_ClearQueuedAudio(g_audioDev);
+            suspendAudio();
         }
         else
         {
-            SDL_PauseAudioDevice(g_audioDev, 0);
+            resumeAudio();
         }
     }
 }
@@ -1107,6 +1241,10 @@ static void requestQuit()
 
 static void toggleFullscreen()
 {
+    bool wasRunning = g_audioRunning;
+    if (wasRunning)
+        suspendAudio();
+
     Uint32 flags = SDL_GetWindowFlags(g_window);
     if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
     {
@@ -1118,6 +1256,14 @@ static void toggleFullscreen()
         SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
         g_cfg.fullscreen = true;
     }
+
+    // Commit the previous frame immediately. Windows may stall the next GL
+    // command while the desktop compositor finishes the mode transition; this
+    // keeps the old frame visible instead of exposing a black backbuffer.
+    SDL_GL_SwapWindow(g_window);
+
+    if (wasRunning)
+        resumeAudio();
 }
 
 static bool isFullscreenActive()
@@ -1232,23 +1378,27 @@ static void loadRom(const std::string& path, bool resumeState = false)
 {
     if (path.empty())
         return;
+    std::string resolved = resolveRomPath(path);
+    if (resolved.empty())
+        return;
 
     if (g_emu.gameLoaded())
         saveSession();
     stopAudio();
 
-    if (!g_emu.loadGame(path))
+    if (!g_emu.loadGame(resolved))
     {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "MesenMD",
-                                 ("Failed to load ROM:\n" + path).c_str(), g_window);
+                                 ("Failed to load ROM:\n" + resolved).c_str(), g_window);
         return;
     }
 
     applyCheatsForCurrentRom();
     startAudio(g_emu.sampleRate());
-    addRecent(path);
+    addRecent(resolved);
     loadStateForRom(resumeState);
-    SDL_SetWindowTitle(g_window, ("MesenMD - " + path).c_str());
+    resumeAudio();
+    SDL_SetWindowTitle(g_window, ("MesenMD - " + resolved).c_str());
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,9 +1429,12 @@ static void updateVideoTexture()
             for (int x = 0; x < w; ++x)
             {
                 uint16_t p = (uint16_t)(row[x*2]) | ((uint16_t)(row[x*2+1]) << 8);
-                uint8_t r = (uint8_t)(((p >> 11) & 0x1F) * 255 / 31);
-                uint8_t g = (uint8_t)(((p >> 5)  & 0x3F) * 255 / 63);
-                uint8_t b = (uint8_t)((p & 0x1F) * 255 / 31);
+                uint8_t r5 = (uint8_t)((p >> 11) & 0x1F);
+                uint8_t g6 = (uint8_t)((p >> 5)  & 0x3F);
+                uint8_t b5 = (uint8_t)(p & 0x1F);
+                uint8_t r = (uint8_t)((r5 << 3) | (r5 >> 2));
+                uint8_t g = (uint8_t)((g6 << 2) | (g6 >> 4));
+                uint8_t b = (uint8_t)((b5 << 3) | (b5 >> 2));
                 uint8_t* dst = &g_rgba[((size_t)y * w + x) * 4];
                 dst[0] = r; dst[1] = g; dst[2] = b; dst[3] = 255;
             }
@@ -1303,17 +1456,19 @@ static void updateVideoTexture()
 
     if (!g_tex)
         glGenTextures(1, &g_tex);
-    if (w != g_texW || h != g_texH)
-    {
-        g_texW = w; g_texH = h;
-        glDeleteTextures(1, &g_tex);
-        glGenTextures(1, &g_tex);
-    }
     glBindTexture(GL_TEXTURE_2D, g_tex);
     bool useLinear = (g_cfg.videoFilter == 1) || (g_cfg.videoFilter == 0 && g_cfg.filterBilinear);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, useLinear ? GL_LINEAR : GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, useLinear ? GL_LINEAR : GL_NEAREST);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_rgba.data());
+    if (w != g_texW || h != g_texH)
+    {
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, g_rgba.data());
+        g_texW = w; g_texH = h;
+    }
+    else
+    {
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, g_rgba.data());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1723,8 +1878,7 @@ static void triggerHotkey(int h, int slot = 1)
             if (inGame) g_emu.reset();
             break;
         case HK_EXIT_GAME:
-            if (isFullscreenActive()) toggleFullscreen();
-            else if (inGame) closeGame();
+            if (inGame) closeGame();
             break;
         case HK_QUIT:
             requestQuit();
@@ -3041,7 +3195,8 @@ static void saveThumbnail()
     std::string dir = p.substr(0, pos);
     if (!dir.empty())
         CreateDirectoryA(dir.c_str(), nullptr);
-    stbi_write_png(p.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4);
+    if (stbi_write_png(p.c_str(), g_texW, g_texH, 4, g_rgba.data(), g_texW * 4))
+        forgetThumbTexture(p);
 }
 
 static std::map<std::string, GLuint> g_thumbCache;
@@ -3363,18 +3518,16 @@ static void drawHomePage()
 
 struct MaskColors
 {
-    ImU32 body, top, slot, accent, text, glow, panel;
+    ImU32 body, top, slot, accent, text;
 };
 
 static MaskColors maskColors(int type)
 {
     bool dark = (g_lastAppliedDark == 1);
-    ImU32 body  = dark ? IM_COL32(15, 17, 22, 175) : IM_COL32(25, 27, 33, 180);
-    ImU32 top   = dark ? IM_COL32(54, 59, 70, 190) : IM_COL32(72, 77, 88, 195);
-    ImU32 slot  = dark ? IM_COL32(4, 5, 8, 235) : IM_COL32(8, 9, 12, 235);
-    ImU32 text  = dark ? IM_COL32(236, 241, 250, 180) : IM_COL32(225, 230, 240, 170);
-    ImU32 glow  = dark ? IM_COL32(255, 255, 255, 10) : IM_COL32(0, 0, 0, 8);
-    ImU32 panel = dark ? IM_COL32(255, 255, 255, 9) : IM_COL32(0, 0, 0, 7);
+    ImU32 body  = dark ? IM_COL32(31, 34, 42, 220) : IM_COL32(58, 62, 72, 220);
+    ImU32 top   = dark ? IM_COL32(73, 79, 92, 230) : IM_COL32(92, 98, 112, 230);
+    ImU32 slot  = dark ? IM_COL32(5, 6, 10, 240) : IM_COL32(10, 11, 15, 240);
+    ImU32 text  = dark ? IM_COL32(238, 243, 252, 210) : IM_COL32(245, 248, 255, 220);
     ImU32 accent;
     switch (type)
     {
@@ -3382,7 +3535,7 @@ static MaskColors maskColors(int type)
         case 2:  accent = IM_COL32(162, 104, 232, 230); break;
         default: accent = IM_COL32(226, 76, 76, 230); break;
     }
-    return { body, top, slot, accent, text, glow, panel };
+    return { body, top, slot, accent, text };
 }
 
 static void drawMdConsole(ImDrawList* dl, ImVec2 center, float w, int type)
@@ -3391,33 +3544,29 @@ static void drawMdConsole(ImDrawList* dl, ImVec2 center, float w, int type)
     float h = w * 0.42f;
     ImVec2 p0(center.x - w * 0.5f, center.y - h * 0.5f);
     ImVec2 p1(center.x + w * 0.5f, center.y + h * 0.5f);
-    float rounding = h * 0.14f;
-    ImU32 outline = IM_COL32(230, 236, 248, 78);
+    float rounding = h * 0.07f;
 
-    dl->AddRectFilled(ImVec2(p0.x + 3.0f, p0.y + 5.0f),
-                      ImVec2(p1.x + 3.0f, p1.y + 5.0f), IM_COL32(0, 0, 0, 70), rounding);
+    dl->AddRectFilled(ImVec2(p0.x + 2.0f, p0.y + 3.0f),
+                      ImVec2(p1.x + 2.0f, p1.y + 3.0f), IM_COL32(0, 0, 0, 55), rounding);
     dl->AddRectFilled(p0, p1, c.body, rounding);
-    dl->AddRect(p0, p1, outline, rounding, 0, 1.0f);
 
     ImVec2 t0(p0.x + w * 0.04f, p0.y + h * 0.05f);
     ImVec2 t1(p1.x - w * 0.04f, p0.y + h * 0.26f);
     dl->AddRectFilled(t0, t1, c.top, rounding * 0.7f);
-    dl->AddRect(t0, t1, outline, rounding * 0.7f, 0, 1.0f);
 
     float slotW = w * 0.34f;
     float slotH = h * 0.16f;
     ImVec2 s0(center.x - slotW * 0.5f, p0.y + h * 0.08f);
     ImVec2 s1(center.x + slotW * 0.5f, s0.y + slotH);
-    dl->AddRectFilled(s0, s1, c.slot, 3.0f);
-    dl->AddRect(s0, s1, outline, 3.0f, 0, 1.0f);
+    dl->AddRectFilled(s0, s1, c.slot, 1.0f);
 
     ImVec2 c0(center.x - slotW * 0.42f, p0.y - h * 0.16f);
     ImVec2 c1(center.x + slotW * 0.42f, p0.y + h * 0.05f);
-    dl->AddRectFilled(c0, c1, c.accent, 2.0f);
+    dl->AddRectFilled(c0, c1, c.accent);
 
     ImVec2 a0(p0.x + w * 0.06f, p1.y - h * 0.22f);
     ImVec2 a1(p1.x - w * 0.06f, p1.y - h * 0.14f);
-    dl->AddRectFilled(a0, a1, c.accent, 2.0f);
+    dl->AddRectFilled(a0, a1, c.accent);
 
     float r = h * 0.09f;
     ImVec2 pc(p1.x - w * 0.10f, p0.y + h * 0.55f);
@@ -3432,25 +3581,22 @@ static void drawMdController(ImDrawList* dl, ImVec2 center, float w, int type)
     float h = w * 0.62f;
     ImVec2 p0(center.x - w * 0.5f, center.y - h * 0.5f);
     ImVec2 p1(center.x + w * 0.5f, center.y + h * 0.5f);
-    float rounding = h * 0.24f;
-    ImU32 outline = IM_COL32(230, 236, 248, 78);
+    float rounding = h * 0.14f;
 
-    dl->AddRectFilled(ImVec2(p0.x + 3.0f, p0.y + 5.0f),
-                      ImVec2(p1.x + 3.0f, p1.y + 5.0f), IM_COL32(0, 0, 0, 70), rounding);
+    dl->AddRectFilled(ImVec2(p0.x + 2.0f, p0.y + 3.0f),
+                      ImVec2(p1.x + 2.0f, p1.y + 3.0f), IM_COL32(0, 0, 0, 55), rounding);
     dl->AddRectFilled(p0, p1, c.body, rounding);
-    dl->AddRect(p0, p1, outline, rounding, 0, 1.0f);
 
     ImVec2 t0(p0.x + w * 0.06f, p0.y + h * 0.10f);
     ImVec2 t1(p1.x - w * 0.06f, p0.y + h * 0.22f);
     dl->AddRectFilled(t0, t1, c.top, rounding * 0.5f);
-    dl->AddRect(t0, t1, outline, rounding * 0.5f, 0, 1.0f);
 
     float dp = w * 0.24f;
     ImVec2 dc(center.x - w * 0.24f, center.y + h * 0.06f);
     dl->AddRectFilled(ImVec2(dc.x - dp * 0.5f, dc.y - dp * 0.17f),
-                      ImVec2(dc.x + dp * 0.5f, dc.y + dp * 0.17f), c.top, 2.0f);
+                      ImVec2(dc.x + dp * 0.5f, dc.y + dp * 0.17f), c.top);
     dl->AddRectFilled(ImVec2(dc.x - dp * 0.17f, dc.y - dp * 0.5f),
-                      ImVec2(dc.x + dp * 0.17f, dc.y + dp * 0.5f), c.top, 2.0f);
+                      ImVec2(dc.x + dp * 0.17f, dc.y + dp * 0.5f), c.top);
 
     float br = w * 0.065f;
     ImVec2 bc(center.x + w * 0.20f, center.y + h * 0.04f);
@@ -3469,17 +3615,13 @@ static void drawSideCaption(ImDrawList* dl, float cx, float y, float w,
     if (!font)
         return;
     MaskColors c = maskColors(g_cfg.maskType);
-    float fs = std::max(15.0f, std::min(25.0f, w * 0.095f));
-    float ss = std::max(10.0f, fs * 0.52f);
+    float fs = std::max(14.0f, std::min(22.0f, w * 0.088f));
+    float ss = std::max(9.0f, fs * 0.50f);
     ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.0f, title);
     ImVec2 us = font->CalcTextSizeA(ss, FLT_MAX, 0.0f, subtitle);
-    float lineW = std::min(w * 0.56f, 170.0f);
-    dl->AddLine(ImVec2(cx - lineW * 0.5f, y - 12.0f),
-                ImVec2(cx + lineW * 0.5f, y - 12.0f),
-                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, 105), 1.2f);
     dl->AddText(font, fs, ImVec2(cx - ts.x * 0.5f, y), c.text, title);
-    dl->AddText(font, ss, ImVec2(cx - us.x * 0.5f, y + ts.y + 7.0f),
-                IM_COL32(200, 206, 220, 105), subtitle);
+    dl->AddText(font, ss, ImVec2(cx - us.x * 0.5f, y + ts.y + 3.0f),
+                IM_COL32(200, 206, 220, 115), subtitle);
 }
 
 static void drawSideMask(const ImVec2& winPos, const ImVec2& winSize,
@@ -3504,71 +3646,42 @@ static void drawSideMask(const ImVec2& winPos, const ImVec2& winSize,
     ImU32 bgBottom = dark ? IM_COL32(3, 4, 7, 255) : IM_COL32(17, 18, 23, 255);
     dl->AddRectFilledMultiColor(winPos, bottomRight, bgTop, bgTop, bgBottom, bgBottom);
 
-    const float frameGap = 9.0f;
+    const float frameGap = 4.0f;
     ImVec2 g0(gamePos.x - frameGap, gamePos.y - frameGap);
     ImVec2 g1(gamePos.x + gameSize.x + frameGap, gamePos.y + gameSize.y + frameGap);
-    ImU32 glowCol = (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 26 : 18);
-    dl->AddRect(ImVec2(g0.x - 7.0f, g0.y - 7.0f), ImVec2(g1.x + 7.0f, g1.y + 7.0f),
-                glowCol, 15.0f, 0, 3.0f);
-    dl->AddRect(ImVec2(g0.x - 3.0f, g0.y - 3.0f), ImVec2(g1.x + 3.0f, g1.y + 3.0f),
-                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 38 : 26), 12.0f, 0, 1.5f);
-    dl->AddRectFilled(ImVec2(g0.x - 3.0f, g0.y - 3.0f),
-                      ImVec2(g1.x + 3.0f, g1.y + 3.0f), IM_COL32(0, 0, 0, dark ? 150 : 90), 13.0f);
-    dl->AddRect(g0, g1, IM_COL32(255, 255, 255, dark ? 18 : 26), 10.0f, 0, 1.0f);
-    dl->AddRect(ImVec2(g0.x - 1.0f, g0.y - 1.0f), ImVec2(g1.x + 1.0f, g1.y + 1.0f),
-                (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 110 : 80), 11.0f, 0, 1.0f);
+    dl->AddRectFilled(g0, g1, IM_COL32(0, 0, 0, dark ? 220 : 150));
+    dl->AddRect(g0, g1, (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 150 : 105), 0.0f, 0, 1.0f);
 
     float top = winPos.y;
     float bottom = bottomRight.y;
     float centerY = top + (bottom - top) * 0.5f;
-    ImU32 panel = dark ? IM_COL32(255, 255, 255, 15) : IM_COL32(0, 0, 0, 10);
-    ImU32 panelBorder = dark ? IM_COL32(255, 255, 255, 18) : IM_COL32(0, 0, 0, 12);
-    ImU32 grid = dark ? IM_COL32(255, 255, 255, 6) : IM_COL32(0, 0, 0, 5);
 
-    if (leftW >= 90.0f)
+    if (leftW >= 72.0f)
     {
-        ImVec2 b0(winPos.x + 8.0f, top + 8.0f);
-        ImVec2 b1(gamePos.x - frameGap - 4.0f, bottom - 8.0f);
-        if (b1.x > b0.x && b1.y > b0.y)
-        {
-            dl->AddRectFilled(b0, b1, panel, 14.0f);
-            dl->AddRect(b0, b1, panelBorder, 14.0f, 0, 1.0f);
-            for (float x = b0.x + 34.0f; x < b1.x; x += 46.0f)
-                dl->AddLine(ImVec2(x, b0.y + 12.0f), ImVec2(x, b1.y - 12.0f), grid, 1.0f);
-            dl->AddLine(ImVec2(b1.x - 1.0f, b0.y + 14.0f), ImVec2(b1.x - 1.0f, b1.y - 14.0f),
-                        (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 62 : 46), 1.5f);
-        }
-        float cw = std::min(leftW * 0.92f, 340.0f);
-        if (cw > 110.0f)
+        float cw = std::min(leftW * 0.84f, 260.0f);
+        if (cw > 64.0f)
         {
             float leftCx = winPos.x + leftW * 0.5f;
-            drawMdConsole(dl, ImVec2(leftCx, centerY - 24.0f), cw, g_cfg.maskType);
+            float artY = centerY - 24.0f;
+            float artH = cw * 0.42f;
+            drawMdConsole(dl, ImVec2(leftCx, artY), cw, g_cfg.maskType);
             const char* title = (g_cfg.maskType == 2) ? "GENESIS"
                               : (g_cfg.maskType == 1 ? "MEGA DRIVE 2" : "MEGA DRIVE");
-            float capY = std::min(centerY + 104.0f, bottom - 78.0f);
+            float capY = std::min(artY + artH * 0.5f + 16.0f, bottom - 52.0f);
             drawSideCaption(dl, leftCx, capY, leftW, title, "16-BIT CONSOLE");
         }
     }
 
-    if (rightW >= 90.0f)
+    if (rightW >= 72.0f)
     {
-        ImVec2 b0(gamePos.x + gameSize.x + frameGap + 4.0f, top + 8.0f);
-        ImVec2 b1(winPos.x + winSize.x - 8.0f, bottom - 8.0f);
-        if (b1.x > b0.x && b1.y > b0.y)
-        {
-            dl->AddRectFilled(b0, b1, panel, 14.0f);
-            dl->AddRect(b0, b1, panelBorder, 14.0f, 0, 1.0f);
-            for (float x = b1.x - 34.0f; x > b0.x; x -= 46.0f)
-                dl->AddLine(ImVec2(x, b0.y + 12.0f), ImVec2(x, b1.y - 12.0f), grid, 1.0f);
-            dl->AddLine(ImVec2(b0.x + 1.0f, b0.y + 14.0f), ImVec2(b0.x + 1.0f, b1.y - 14.0f),
-                        (c.accent & 0x00FFFFFF) | IM_COL32(0, 0, 0, dark ? 62 : 46), 1.5f);
-        }
-        float cw = std::min(rightW * 0.86f, 300.0f);
-        if (cw > 110.0f)
+        float cw = std::min(rightW * 0.72f, 250.0f);
+        if (cw > 64.0f)
         {
             float rightCx = gamePos.x + gameSize.x + rightW * 0.5f;
-            drawMdController(dl, ImVec2(rightCx, centerY - 24.0f), cw, g_cfg.maskType);
-            float capY = std::min(centerY + 112.0f, bottom - 78.0f);
+            float artY = centerY - 26.0f;
+            float artH = cw * 0.62f;
+            drawMdController(dl, ImVec2(rightCx, artY), cw, g_cfg.maskType);
+            float capY = std::min(artY + artH * 0.5f + 16.0f, bottom - 52.0f);
             drawSideCaption(dl, rightCx, capY, rightW, "CONTROL PAD", "3 BUTTON");
         }
     }
@@ -3851,6 +3964,72 @@ static void centerWindowOnPrimary(int w, int h, int& x, int& y)
     }
 }
 
+static void migrateRecentAsset(const std::string& oldPath, const std::string& newPath)
+{
+    auto copyIfMissing = [](const std::string& from, const std::string& to)
+    {
+        if (from.empty() || to.empty() || samePath(from, to) ||
+            !fileExists(from) || fileExists(to))
+            return;
+        std::wstring wfrom = utf8ToWide(from);
+        std::wstring wto = utf8ToWide(to);
+        if (!wfrom.empty() && !wto.empty())
+            CopyFileW(wfrom.c_str(), wto.c_str(), TRUE);
+    };
+
+    copyIfMissing(thumbPathForPath(oldPath), thumbPathForPath(newPath));
+    for (int slot = 0; slot <= 10; ++slot)
+    {
+        copyIfMissing(stateThumbPathForRomPath(oldPath, slot),
+                      stateThumbPathForRomPath(newPath, slot));
+    }
+}
+
+static void normalizeRecentPaths()
+{
+    std::vector<std::string> normalized;
+    normalized.reserve(g_cfg.recentGames.size());
+    bool changed = false;
+
+    for (const std::string& raw : g_cfg.recentGames)
+    {
+        std::string path = resolveRomPath(raw);
+        if (path.empty() || !fileExists(path))
+        {
+            changed = true;
+            continue;
+        }
+
+        bool duplicate = false;
+        for (const std::string& existing : normalized)
+        {
+            if (samePath(existing, path))
+            {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate)
+        {
+            changed = true;
+            continue;
+        }
+
+        if (path != raw)
+        {
+            migrateRecentAsset(raw, path);
+            changed = true;
+        }
+        normalized.push_back(path);
+    }
+
+    if (changed)
+    {
+        g_cfg.recentGames.swap(normalized);
+        saveConfig();
+    }
+}
+
 int main(int argc, char** argv)
 {
     (void)argc;
@@ -3859,13 +4038,7 @@ int main(int argc, char** argv)
     populateScancodeNames();
     loadConfig();
     applyEmulatorSettings();
-    size_t recentCount = g_cfg.recentGames.size();
-    g_cfg.recentGames.erase(
-        std::remove_if(g_cfg.recentGames.begin(), g_cfg.recentGames.end(),
-                       [](const std::string& path) { return !fileExists(path); }),
-        g_cfg.recentGames.end());
-    if (g_cfg.recentGames.size() != recentCount)
-        saveConfig();
+    normalizeRecentPaths();
     // Always launch windowed; fullscreen is a runtime toggle only (F11).
     g_cfg.fullscreen = false;
     SetConsoleCtrlHandler(consoleCtrlHandler, TRUE);
@@ -4011,25 +4184,26 @@ int main(int argc, char** argv)
             handleEvent(e);
         updateInput();
         pollPadRebind();
+        bool fastForward = false;
         if (g_emu.gameLoaded())
         {
-            bool fastForward = !g_emu.paused() && fastForwardHeld();
-            int frameCount = 1;
+            fastForward = !g_emu.paused() && fastForwardHeld();
             if (fastForward)
             {
-                frameCount = (g_cfg.fastForwardSpeed <= 0)
+                suspendAudio();
+                int frameCount = (g_cfg.fastForwardSpeed <= 0)
                     ? 16 : std::max(1, std::min(16, g_cfg.fastForwardSpeed));
+                for (int i = 0; i < frameCount; ++i)
+                    g_emu.runFrame();
             }
-            for (int i = 0; i < frameCount; ++i)
-                g_emu.runFrame();
-        }
-
-        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused() && !fastForwardHeld())
-        {
-            const std::vector<int16_t>& aq = g_emu.audioQueue();
-            if (!aq.empty())
+            else
             {
-                SDL_QueueAudio(g_audioDev, aq.data(), aq.size() * sizeof(int16_t));
+                if (g_audioDev && !g_emu.paused() && !g_audioRunning)
+                    resumeAudio();
+                if (g_audioRunning)
+                    pumpAudio();
+                else
+                    g_emu.runFrame();
             }
         }
 
@@ -4090,24 +4264,10 @@ int main(int argc, char** argv)
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
         SDL_GL_SwapWindow(g_window);
 
-        // Pace emulation to ~real-time using audio queue occupancy.
-        if (g_emu.gameLoaded() && g_audioDev && !g_emu.paused() && !fastForwardHeld())
-        {
-            double rate = g_emu.sampleRate();
-            int maxBytes = (int)(rate * 0.20 * 2 * 2); // 200ms of stereo S16
-            while (SDL_GetQueuedAudioSize(g_audioDev) > maxBytes)
-            {
-                SDL_Delay(1);
-                SDL_Event e2;
-                while (SDL_PollEvent(&e2))
-                    handleEvent(e2);
-            }
-        }
-
         Uint64 end = SDL_GetPerformanceCounter();
         double elapsedMs = (double)(end - frameStart) * 1000.0 / (double)perfFreq;
         double targetMs = g_emu.gameLoaded() ? (1000.0 / (g_emu.fps() > 0 ? g_emu.fps() : 60.0)) : 16.67;
-        if (g_emu.gameLoaded() && !g_emu.paused() && fastForwardHeld())
+        if (g_emu.gameLoaded() && fastForward)
         {
             if (g_cfg.fastForwardSpeed <= 0)
                 targetMs = 0.0;

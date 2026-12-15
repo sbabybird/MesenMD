@@ -319,6 +319,7 @@ void Emulator::unloadGame()
         api_->unload_game();
     }
     gameLoaded_ = false;
+    paused_ = false;
     romPath_.clear();
     videoFrame_.clear();
     videoWidth_ = videoHeight_ = 0;
