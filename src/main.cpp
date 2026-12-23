@@ -80,8 +80,8 @@ static const SDL_GameControllerButton g_defaultHotkeyMod[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_BACK,        // Save State  (Select + Right Shoulder)
     SDL_CONTROLLER_BUTTON_BACK,        // Load State  (Select + Left Shoulder)
     SDL_CONTROLLER_BUTTON_LEFTSTICK,   // Reset       (L3 + R3)
-    SDL_CONTROLLER_BUTTON_BACK,        // Exit Game   (Select + Start)
-    SDL_CONTROLLER_BUTTON_BACK,        // Quit Program (Select + Y)
+    SDL_CONTROLLER_BUTTON_BACK,        // Exit Game   (Select + Y)
+    SDL_CONTROLLER_BUTTON_BACK,        // Quit Program (Select + Start)
     SDL_CONTROLLER_BUTTON_BACK,        // Pause       (Select + A)
     SDL_CONTROLLER_BUTTON_BACK,        // Fullscreen  (Select + B)
     SDL_CONTROLLER_BUTTON_INVALID,     // Fast Forward
@@ -93,8 +93,8 @@ static const SDL_GameControllerButton g_defaultHotkeyButton[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, // Save State  (Select + Right Shoulder)
     SDL_CONTROLLER_BUTTON_LEFTSHOULDER,  // Load State  (Select + Left Shoulder)
     SDL_CONTROLLER_BUTTON_RIGHTSTICK,    // Reset       (L3 + R3)
-    SDL_CONTROLLER_BUTTON_START,         // Exit Game   (Select + Start)
-    SDL_CONTROLLER_BUTTON_Y,             // Quit Program (Select + Y)
+    SDL_CONTROLLER_BUTTON_Y,             // Exit Game   (Select + Y)
+    SDL_CONTROLLER_BUTTON_START,         // Quit Program (Select + Start)
     SDL_CONTROLLER_BUTTON_A,             // Pause       (Select + A)
     SDL_CONTROLLER_BUTTON_B,             // Fullscreen  (Select + B)
     SDL_CONTROLLER_BUTTON_INVALID,       // Fast Forward
@@ -750,6 +750,25 @@ static void loadConfig()
         else if (key == "recent")
             g_cfg.recentGames.push_back(val);
     }
+}
+
+// Preserve existing custom bindings, but move users who still have the previous
+// Select+Start exit-game / Select+Y quit-program defaults to the new mapping.
+static void migrateLegacyHotkeyDefaults()
+{
+    const bool legacyExitGame =
+        g_cfg.hotkeyMod[HK_EXIT_GAME] == SDL_CONTROLLER_BUTTON_BACK &&
+        g_cfg.hotkeyButton[HK_EXIT_GAME] == SDL_CONTROLLER_BUTTON_START;
+    const bool legacyQuit =
+        g_cfg.hotkeyMod[HK_QUIT] == SDL_CONTROLLER_BUTTON_BACK &&
+        g_cfg.hotkeyButton[HK_QUIT] == SDL_CONTROLLER_BUTTON_Y;
+
+    if (!legacyExitGame || !legacyQuit)
+        return;
+
+    g_cfg.hotkeyButton[HK_EXIT_GAME] = SDL_CONTROLLER_BUTTON_Y;
+    g_cfg.hotkeyButton[HK_QUIT] = SDL_CONTROLLER_BUTTON_START;
+    saveConfig();
 }
 
 static bool systemUsesDarkTheme()
@@ -3317,6 +3336,51 @@ static bool mdActionActive(int action)
     return false;
 }
 
+// Home-page controls are UI actions, not Mega Drive button actions. Keep them
+// independent from the emulator mapping so Xbox A always confirms and X deletes.
+static bool homeMenuConfirmHeld()
+{
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    if (keys[SDL_SCANCODE_RETURN] || keys[SDL_SCANCODE_KP_ENTER] || keys[SDL_SCANCODE_SPACE])
+        return true;
+
+    for (const Pad& pad : g_pads)
+    {
+        if (pad.gc)
+        {
+            if (SDL_GameControllerGetButton(pad.gc, SDL_CONTROLLER_BUTTON_A) ||
+                SDL_GameControllerGetButton(pad.gc, SDL_CONTROLLER_BUTTON_START))
+                return true;
+        }
+        else if (pad.buttonCount >= 1 && SDL_JoystickGetButton(pad.joy, 0))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool homeMenuDeleteHeld()
+{
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+    if (keys[SDL_SCANCODE_DELETE] || keys[SDL_SCANCODE_BACKSPACE])
+        return true;
+
+    for (const Pad& pad : g_pads)
+    {
+        if (pad.gc)
+        {
+            if (SDL_GameControllerGetButton(pad.gc, SDL_CONTROLLER_BUTTON_X))
+                return true;
+        }
+        else if (pad.buttonCount >= 4 && SDL_JoystickGetButton(pad.joy, 3))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void drawHomePage()
 {
     ImVec2 avail = ImGui::GetContentRegionAvail();
@@ -3393,10 +3457,10 @@ static void drawHomePage()
     std::string deleted;
     bool navMoved = false;
 
-    // Edge-detect the MD "A" (confirm) / "B" (delete) presses even while an
-    // overlay is open, so a held button cannot trigger a surprise launch.
-    bool confirmHeld = mdActionActive(AID_A);
-    bool deleteHeld  = mdActionActive(AID_B);
+    // Edge-detect UI presses even while an overlay is open, so a held button
+    // cannot trigger a surprise launch after the overlay closes.
+    bool confirmHeld = homeMenuConfirmHeld();
+    bool deleteHeld  = homeMenuDeleteHeld();
     bool confirmPressed = confirmHeld && !g_homePrevConfirm;
     bool deletePressed  = deleteHeld  && !g_homePrevDelete;
     g_homePrevConfirm = confirmHeld;
@@ -3410,9 +3474,9 @@ static void drawHomePage()
         bool down  = mdActionActive(AID_DOWN);
         navMoved = homeNavStep(left, right, up, down, cols, count);
 
-        if (confirmPressed)
+        if (confirmPressed && !deleteHeld)
             clicked = g_cfg.recentGames[g_homeIndex];
-        if (deletePressed)
+        if (deletePressed && !confirmHeld)
             deleted = g_cfg.recentGames[g_homeIndex];
     }
 
@@ -3506,8 +3570,8 @@ static void drawHomePage()
 
     if (!overlayOpen)
     {
-        ImGui::TextDisabled(tr("D-Pad / Arrows: Select    A: Play    B: Delete",
-            "方向键/D-Pad：选择    A：开始    B：删除"));
+        ImGui::TextDisabled(tr("D-Pad / Arrows: Select    A/Enter: Play    X/Del: Delete",
+            "方向键/D-Pad：选择    A/Enter：开始    X/Del：删除"));
     }
     if (!deleted.empty())
         deleteRecentSnapshot(deleted);
@@ -4037,6 +4101,7 @@ int main(int argc, char** argv)
 
     populateScancodeNames();
     loadConfig();
+    migrateLegacyHotkeyDefaults();
     applyEmulatorSettings();
     normalizeRecentPaths();
     // Always launch windowed; fullscreen is a runtime toggle only (F11).
@@ -4107,7 +4172,10 @@ int main(int argc, char** argv)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     applyTheme(true);
-    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    // MesenMD owns keyboard/gamepad navigation. ImGui's built-in gamepad nav
+    // treats controller X as its internal menu key, which conflicts with the
+    // emulator input and can briefly show an unintended navigation window.
+    ImGui::GetIO().ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
 
     {
         ImGuiIO& io = ImGui::GetIO();

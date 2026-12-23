@@ -197,9 +197,9 @@ MesenMD.exe "C:\path\to\game.md"
 |------|------|
 | 保存状态 | Select + 右肩键（RB） |
 | 加载状态 | Select + 左肩键（LB） |
-| 退出游戏 | Select + Start |
+| 退出游戏 | Select + Y |
 | 重置游戏 | L3 + R3（同时按下左右摇杆） |
-| 退出程序 | Select + Y |
+| 退出程序 | Select + Start |
 | 暂停 | Select + A |
 | 全屏 | Select + B |
 

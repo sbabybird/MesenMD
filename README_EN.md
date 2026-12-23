@@ -197,9 +197,9 @@ You can also use `File -> Open ROM...` (Ctrl+O) to pick `.md / .bin / .gen / .sm
 |------|------|
 | Save State | Select + Right Shoulder (RB) |
 | Load State | Select + Left Shoulder (LB) |
-| Exit Game | Select + Start |
+| Exit Game | Select + Y |
 | Reset | L3 + R3 (press both sticks) |
-| Quit Program | Select + Y |
+| Quit Program | Select + Start |
 | Pause | Select + A |
 | Fullscreen | Select + B |
 
