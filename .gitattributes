@@ -4,6 +4,7 @@
 
 # Explicitly mark binary assets.
 *.png binary
+*.ico binary
 *.jpg binary
 *.doc binary
 *.pdf binary

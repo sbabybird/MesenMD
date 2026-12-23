@@ -9,9 +9,25 @@ set "MINGW=D:\ThirdLib\mingw64\bin"
 set "SDLROOT=third_party\SDL2-2.32.10\x86_64-w64-mingw32"
 set "IMGUI=third_party\imgui-master"
 set "COREINC=third_party\Genesis-Plus-GX-master\libretro\libretro-common\include"
+set "RESOURCE_OBJ=MesenMD.res.o"
 
 if not exist "%MINGW%\g++.exe" (
     echo ERROR: g++ not found at "%MINGW%\g++.exe". Edit MINGW path in build.cmd.
+    exit /b 1
+)
+if not exist "%MINGW%\windres.exe" (
+    echo ERROR: windres not found at "%MINGW%\windres.exe". Edit MINGW path in build.cmd.
+    exit /b 1
+)
+if not exist "resources\MesenMD.ico" (
+    echo ERROR: icon not found at resources\MesenMD.ico.
+    exit /b 1
+)
+
+"%MINGW%\windres.exe" -Iresources resources\MesenMD.rc -O coff -o "%RESOURCE_OBJ%"
+if errorlevel 1 (
+    echo.
+    echo Resource build FAILED.
     exit /b 1
 )
 
@@ -23,6 +39,7 @@ if not exist "%MINGW%\g++.exe" (
   -I"%COREINC%" ^
   -Ithird_party\stb ^
   src\main.cpp src\emulator.cpp src\gl_loader.cpp src\video_filters.cpp src\stb_impl.cpp ^
+  "%RESOURCE_OBJ%" ^
   "%IMGUI%\imgui.cpp" "%IMGUI%\imgui_draw.cpp" "%IMGUI%\imgui_tables.cpp" "%IMGUI%\imgui_widgets.cpp" ^
   "%IMGUI%\backends\imgui_impl_sdl2.cpp" "%IMGUI%\backends\imgui_impl_opengl3.cpp" ^
   -L"%SDLROOT%\lib" ^
@@ -44,6 +61,7 @@ if exist third_party\Genesis-Plus-GX-master\genesis_plus_gx_libretro.dll (
     echo WARNING: core DLL not found. Build it first - see README.md.
 )
 
+del /Q "%RESOURCE_OBJ%" >nul 2>nul
 echo.
 echo Build complete: MesenMD.exe
 endlocal

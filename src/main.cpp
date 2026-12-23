@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.2"
+#define MESENMD_VERSION "1.3.4"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -1256,6 +1256,26 @@ static void requestQuit()
     g_quitRequested = true;
     doQuitSave();
     g_running = false;
+}
+
+static void applyWindowIcon()
+{
+    if (!g_window)
+        return;
+
+    HICON icon = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1),
+                                   IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    if (!icon)
+        return;
+
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(g_window, &info) || info.subsystem != SDL_SYSWM_WINDOWS)
+        return;
+
+    HWND hwnd = info.info.win.window;
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon);
 }
 
 static void toggleFullscreen()
@@ -4150,6 +4170,7 @@ int main(int argc, char** argv)
         SDL_Quit();
         return 1;
     }
+    applyWindowIcon();
     SDL_SetWindowMinimumSize(g_window, 640, 400);
     if (g_cfg.windowSaved && g_cfg.windowMaximized)
         SDL_MaximizeWindow(g_window);
