@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.5"
+#define MESENMD_VERSION "1.3.6"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -403,6 +403,8 @@ static Uint64 g_lastThemeCheckMs = 0;
 static int   g_lastAppliedDark = -1;
 static ImVec4 g_clearColor(0.02f, 0.02f, 0.03f, 1.0f);
 static volatile bool g_quitRequested = false;
+static Uint64 g_lastMouseActivityMs = 0;
+static constexpr Uint64 kMouseCursorHideDelayMs = 1500;
 
 static BOOL WINAPI consoleCtrlHandler(DWORD type)
 {
@@ -1271,21 +1273,41 @@ static void applyWindowIcon()
 static void toggleFullscreen()
 {
     Uint32 flags = SDL_GetWindowFlags(g_window);
+    Uint64 now = SDL_GetTicks64();
     if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
     {
         SDL_SetWindowFullscreen(g_window, 0);
         g_cfg.fullscreen = false;
+        SDL_ShowCursor(SDL_ENABLE);
     }
     else
     {
         SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
         g_cfg.fullscreen = true;
+        g_lastMouseActivityMs = now >= kMouseCursorHideDelayMs
+            ? now - kMouseCursorHideDelayMs : 0;
+        SDL_ShowCursor(SDL_DISABLE);
     }
 }
 
 static bool isFullscreenActive()
 {
     return (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP) != 0;
+}
+
+static void updateMouseCursor()
+{
+    if (!g_window)
+        return;
+
+    Uint32 flags = SDL_GetWindowFlags(g_window);
+    bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+    bool mouseDown = SDL_GetMouseState(nullptr, nullptr) != 0;
+    Uint64 now = SDL_GetTicks64();
+    bool idle = now - g_lastMouseActivityMs >= kMouseCursorHideDelayMs;
+    bool hide = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) && focused && idle && !mouseDown;
+
+    SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE);
 }
 
 // ---------------------------------------------------------------------------
@@ -3819,6 +3841,11 @@ static void drawViewport()
 static void handleEvent(const SDL_Event& e)
 {
     ImGui_ImplSDL2_ProcessEvent(&e);
+    if (e.type == SDL_MOUSEMOTION || e.type == SDL_MOUSEBUTTONDOWN ||
+        e.type == SDL_MOUSEBUTTONUP || e.type == SDL_MOUSEWHEEL)
+    {
+        g_lastMouseActivityMs = SDL_GetTicks64();
+    }
     if (e.type == SDL_QUIT)
     {
         requestQuit();
@@ -4313,6 +4340,7 @@ int main(int argc, char** argv)
         }
 
         ImGui::Render();
+        updateMouseCursor();
         int dw = 0, dh = 0;
         SDL_GL_GetDrawableSize(g_window, &dw, &dh);
         if (dw > 0 && dh > 0)
