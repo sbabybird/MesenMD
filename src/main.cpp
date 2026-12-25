@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.4"
+#define MESENMD_VERSION "1.3.5"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -222,7 +222,6 @@ struct Config
         bool enabled = true;
     };
 
-    int videoScale = 0;              // 0 = fit, 1+ = integer scale
     bool filterBilinear = false;
     bool showFps = false;
     bool audioEnabled = true;
@@ -444,13 +443,6 @@ static const char* actionName(int a)
     return g_actionNames[a];
 }
 
-static const char* comboWindowScale()
-{
-    return (g_cfg.language == 1)
-        ? "适应窗口\0原始\0x2\0x3\0x4\0x5\0"
-        : "Fit to window\0Original\0x2\0x3\0x4\0x5\0";
-}
-
 static const char* comboVideoFilter()
 {
     return (g_cfg.language == 1)
@@ -532,7 +524,6 @@ static bool writeFileAtomic(const std::string& path, const void* data, size_t si
 static void saveConfig()
 {
     std::ostringstream ss;
-    ss << "videoScale=" << g_cfg.videoScale << "\n";
     ss << "filterBilinear=" << (g_cfg.filterBilinear ? 1 : 0) << "\n";
     ss << "showFps=" << (g_cfg.showFps ? 1 : 0) << "\n";
     ss << "audioEnabled=" << (g_cfg.audioEnabled ? 1 : 0) << "\n";
@@ -612,8 +603,7 @@ static void loadConfig()
         if (eq == std::string::npos) continue;
         std::string key = line.substr(0, eq);
         std::string val = line.substr(eq + 1);
-        if (key == "videoScale")       g_cfg.videoScale = std::atoi(val.c_str());
-        else if (key == "filterBilinear") g_cfg.filterBilinear = std::atoi(val.c_str()) != 0;
+        if (key == "filterBilinear")   g_cfg.filterBilinear = std::atoi(val.c_str()) != 0;
         else if (key == "showFps")     g_cfg.showFps = std::atoi(val.c_str()) != 0;
         else if (key == "audioEnabled") g_cfg.audioEnabled = std::atoi(val.c_str()) != 0;
         else if (key == "videoFilter") g_cfg.videoFilter = std::atoi(val.c_str());
@@ -1280,10 +1270,6 @@ static void applyWindowIcon()
 
 static void toggleFullscreen()
 {
-    bool wasRunning = g_audioRunning;
-    if (wasRunning)
-        suspendAudio();
-
     Uint32 flags = SDL_GetWindowFlags(g_window);
     if (flags & SDL_WINDOW_FULLSCREEN_DESKTOP)
     {
@@ -1295,14 +1281,6 @@ static void toggleFullscreen()
         SDL_SetWindowFullscreen(g_window, SDL_WINDOW_FULLSCREEN_DESKTOP);
         g_cfg.fullscreen = true;
     }
-
-    // Commit the previous frame immediately. Windows may stall the next GL
-    // command while the desktop compositor finishes the mode transition; this
-    // keeps the old frame visible instead of exposing a black backbuffer.
-    SDL_GL_SwapWindow(g_window);
-
-    if (wasRunning)
-        resumeAudio();
 }
 
 static bool isFullscreenActive()
@@ -2249,7 +2227,6 @@ static void drawVideoSettings()
     ImGui::SetNextWindowSize(ImVec2(420, 320), ImGuiCond_FirstUseEver);
     if (ImGui::Begin(tr("Video", "视频"), &g_showVideo))
     {
-        ImGui::Combo(tr("Window scale", "窗口缩放"), &g_cfg.videoScale, comboWindowScale());
         ImGui::Combo(tr("Video filter", "视频滤镜"), &g_cfg.videoFilter, comboVideoFilter());
         ImGui::Combo(tr("Aspect ratio", "宽高比"), &g_cfg.aspectRatio, comboAspectRatio());
         ImGui::Separator();
@@ -3774,7 +3751,7 @@ static void drawSideMask(const ImVec2& winPos, const ImVec2& winSize,
 static void drawViewport()
 {
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    float yTop = vp->WorkPos.y + (isFullscreenActive() ? 0.0f : ImGui::GetFrameHeight());
+    float yTop = vp->WorkPos.y;
     float yBottom = vp->WorkPos.y + vp->WorkSize.y - (isFullscreenActive() ? 0.0f : 24.0f);
     ImGui::SetNextWindowPos(ImVec2(vp->WorkPos.x, yTop));
     ImGui::SetNextWindowSize(ImVec2(vp->WorkSize.x, yBottom - yTop));
@@ -3815,14 +3792,6 @@ static void drawViewport()
     float destW = avail.x;
     float destH = destW / aspect;
     if (destH > avail.y) { destH = avail.y; destW = destH * aspect; }
-
-    if (g_cfg.videoScale >= 2)
-    {
-        float scale = (float)(g_cfg.videoScale - 1);
-        destW = baseW * scale; destH = baseH * scale;
-        if (destW > avail.x) destW = avail.x;
-        if (destH > avail.y) destH = avail.y;
-    }
 
     ImVec2 imgSize(destW, destH);
     ImVec2 availStart = ImGui::GetCursorScreenPos();

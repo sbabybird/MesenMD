@@ -4,7 +4,7 @@
 
 > English: [README_EN.md](README_EN.md)
 
-**当前版本：v1.3.2**  ·  Windows (MinGW-w64)  ·  作者：[sbabybird](https://github.com/sbabybird)
+**当前版本：v1.3.5**  ·  Windows (MinGW-w64)  ·  作者：[sbabybird](https://github.com/sbabybird)
 
 - **核心**：[Genesis Plus GX (libretro)](https://github.com/libretro/Genesis-Plus-GX) —— RetroArch 的官方 MD 核心，精度高，支持 MD / Sega CD / Master System / Game Gear。
 - **前端界面**：SDL2 + OpenGL 3 + Dear ImGui，深色主题，行为与外观尽量贴近 Mesen2。
@@ -35,7 +35,6 @@
 
 - [x] 加载 Mega Drive / Genesis ROM（命令行参数或 `文件 -> 打开 ROM...`）
 - [x] 「最近打开」历史记录，首页以截图卡片展示
-- [x] 视频缩放：适配窗口 / 原始 / 整数倍（x2–x5）
 - [x] 双线性过滤开关
 - [x] 帧率显示 FPS
 - [x] 音频输出（SDL2 队列驱动，接近实时节奏）

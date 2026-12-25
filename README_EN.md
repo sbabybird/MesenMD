@@ -4,7 +4,7 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 
 > 中文版：看 [README.md](README.md)
 
-**Current version: v1.3.2**  ·  Windows (MinGW-w64)  ·  Author: [sbabybird](https://github.com/sbabybird)
+**Current version: v1.3.5**  ·  Windows (MinGW-w64)  ·  Author: [sbabybird](https://github.com/sbabybird)
 
 - **Core**: [Genesis Plus GX (libretro)](https://github.com/libretro/Genesis-Plus-GX) — the official MD core used by RetroArch; high accuracy, supports MD / Sega CD / Master System / Game Gear.
 - **Front-end**: SDL2 + OpenGL 3 + Dear ImGui, dark theme, behavior and appearance as close to Mesen2 as possible.
@@ -35,7 +35,6 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 
 - [x] Load Mega Drive / Genesis ROM (command line or `File -> Open ROM...`)
 - [x] Recent-games history, shown as snapshot cards on the home page
-- [x] Video scaling: fit window / native / integer (x2–x5)
 - [x] Bilinear filter toggle
 - [x] On-screen FPS counter
 - [x] Audio output (SDL2 queue-driven, near real-time)
