@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.6"
+#define MESENMD_VERSION "1.3.7"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -405,6 +405,9 @@ static ImVec4 g_clearColor(0.02f, 0.02f, 0.03f, 1.0f);
 static volatile bool g_quitRequested = false;
 static Uint64 g_lastMouseActivityMs = 0;
 static constexpr Uint64 kMouseCursorHideDelayMs = 1500;
+static HWND g_cursorHookWindow = nullptr;
+static WNDPROC g_previousWindowProc = nullptr;
+static bool g_mouseCursorHidden = false;
 
 static BOOL WINAPI consoleCtrlHandler(DWORD type)
 {
@@ -1098,6 +1101,7 @@ static void loadStateForRom(bool force)
 
 static void stopAudio();  // defined in audio section below
 static void saveThumbnail();  // defined in home-page section below
+static void setMouseCursorHidden(bool hidden);
 
 static void saveSession()
 {
@@ -1116,6 +1120,7 @@ static void closeGame()
     {
         SDL_SetWindowFullscreen(g_window, 0);
         g_cfg.fullscreen = false;
+        setMouseCursorHidden(false);
         SDL_GL_SwapWindow(g_window);
         saveConfig();
     }
@@ -1270,6 +1275,68 @@ static void applyWindowIcon()
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon);
 }
 
+static void setMouseCursorHidden(bool hidden)
+{
+    if (g_mouseCursorHidden == hidden)
+        return;
+
+    g_mouseCursorHidden = hidden;
+    SDL_ShowCursor(hidden ? SDL_DISABLE : SDL_ENABLE);
+    if (hidden)
+    {
+        ::SetCursor(nullptr);
+    }
+    else
+    {
+        ::SetCursor(::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))); // IDC_ARROW
+    }
+}
+
+static LRESULT CALLBACK cursorWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    if (msg == WM_SETCURSOR && hwnd == g_cursorHookWindow && g_mouseCursorHidden)
+    {
+        ::SetCursor(nullptr);
+        return TRUE;
+    }
+
+    if (g_previousWindowProc)
+        return CallWindowProcW(g_previousWindowProc, hwnd, msg, wParam, lParam);
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void installMouseCursorHook()
+{
+    if (!g_window || g_previousWindowProc)
+        return;
+
+    SDL_SysWMinfo info;
+    SDL_VERSION(&info.version);
+    if (!SDL_GetWindowWMInfo(g_window, &info) || info.subsystem != SDL_SYSWM_WINDOWS)
+        return;
+
+    HWND hwnd = info.info.win.window;
+    SetLastError(ERROR_SUCCESS);
+    WNDPROC previous = (WNDPROC)SetWindowLongPtrW(
+        hwnd, GWLP_WNDPROC, (LONG_PTR)cursorWindowProc);
+    if (!previous && GetLastError() != ERROR_SUCCESS)
+        return;
+
+    g_cursorHookWindow = hwnd;
+    g_previousWindowProc = previous;
+}
+
+static void removeMouseCursorHook()
+{
+    if (!g_cursorHookWindow || !g_previousWindowProc)
+        return;
+
+    setMouseCursorHidden(false);
+    SetWindowLongPtrW(g_cursorHookWindow, GWLP_WNDPROC, (LONG_PTR)g_previousWindowProc);
+    g_previousWindowProc = nullptr;
+    g_cursorHookWindow = nullptr;
+}
+
 static void toggleFullscreen()
 {
     Uint32 flags = SDL_GetWindowFlags(g_window);
@@ -1278,7 +1345,7 @@ static void toggleFullscreen()
     {
         SDL_SetWindowFullscreen(g_window, 0);
         g_cfg.fullscreen = false;
-        SDL_ShowCursor(SDL_ENABLE);
+        setMouseCursorHidden(false);
     }
     else
     {
@@ -1286,7 +1353,7 @@ static void toggleFullscreen()
         g_cfg.fullscreen = true;
         g_lastMouseActivityMs = now >= kMouseCursorHideDelayMs
             ? now - kMouseCursorHideDelayMs : 0;
-        SDL_ShowCursor(SDL_DISABLE);
+        setMouseCursorHidden(true);
     }
 }
 
@@ -1300,14 +1367,12 @@ static void updateMouseCursor()
     if (!g_window)
         return;
 
-    Uint32 flags = SDL_GetWindowFlags(g_window);
-    bool focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
     bool mouseDown = SDL_GetMouseState(nullptr, nullptr) != 0;
     Uint64 now = SDL_GetTicks64();
     bool idle = now - g_lastMouseActivityMs >= kMouseCursorHideDelayMs;
-    bool hide = (flags & SDL_WINDOW_FULLSCREEN_DESKTOP) && focused && idle && !mouseDown;
+    bool hide = isFullscreenActive() && idle && !mouseDown;
 
-    SDL_ShowCursor(hide ? SDL_DISABLE : SDL_ENABLE);
+    setMouseCursorHidden(hide);
 }
 
 // ---------------------------------------------------------------------------
@@ -4246,6 +4311,7 @@ int main(int argc, char** argv)
         LocalFree(wargv);
 
     enumeratePads();
+    installMouseCursorHook();
 
     g_running = true;
     Uint64 perfFreq = SDL_GetPerformanceFrequency();
@@ -4386,6 +4452,7 @@ int main(int argc, char** argv)
     }
     g_cfg.windowMaximized = (SDL_GetWindowFlags(g_window) & SDL_WINDOW_MAXIMIZED) != 0;
 
+    removeMouseCursorHook();
     SDL_GL_DeleteContext(g_glContext);
     SDL_DestroyWindow(g_window);
     shutdownPads();
