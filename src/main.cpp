@@ -24,7 +24,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.7"
+#define MESENMD_VERSION "1.3.8"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -1277,16 +1277,16 @@ static void applyWindowIcon()
 
 static void setMouseCursorHidden(bool hidden)
 {
-    if (g_mouseCursorHidden == hidden)
-        return;
-
+    bool changed = g_mouseCursorHidden != hidden;
     g_mouseCursorHidden = hidden;
-    SDL_ShowCursor(hidden ? SDL_DISABLE : SDL_ENABLE);
+    if (changed)
+        SDL_ShowCursor(hidden ? SDL_DISABLE : SDL_ENABLE);
+
     if (hidden)
     {
         ::SetCursor(nullptr);
     }
-    else
+    else if (changed)
     {
         ::SetCursor(::LoadCursorW(nullptr, MAKEINTRESOURCEW(32512))); // IDC_ARROW
     }
@@ -4257,7 +4257,10 @@ int main(int argc, char** argv)
     // MesenMD owns keyboard/gamepad navigation. ImGui's built-in gamepad nav
     // treats controller X as its internal menu key, which conflicts with the
     // emulator input and can briefly show an unintended navigation window.
-    ImGui::GetIO().ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+    ImGuiIO& ioConfig = ImGui::GetIO();
+    ioConfig.ConfigFlags &= ~(ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad);
+    // ImGui otherwise restores the arrow cursor every frame after MesenMD hides it.
+    ioConfig.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
     {
         ImGuiIO& io = ImGui::GetIO();
