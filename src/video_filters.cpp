@@ -696,7 +696,9 @@ if (INV == 1.0){ mul_res = inv_gamma(mul_res,pwr);}
 )RA";
 static const char* kScanSrc    = R"RA(// Parameter lines go here:
 #pragma parameter SCANLINE_SINE_COMP_A "Grid Strength" 0.15 0.0 0.5 0.05
-#pragma parameter SCANLINE_SINE_COMP_B "Scanline Strength" 0.5 0.0 1.0 0.05
+#pragma parameter SCANLINE_SINE_COMP_B "Scanline Strength" 0.65 0.0 1.0 0.05
+#pragma parameter SCANLINE_WIDTH "Scanline Width" 1.0 0.5 2.5 0.05
+#pragma parameter SCANLINE_SPACING "Scanline Spacing" 1.0 1.0 3.0 0.1
 #pragma parameter size "Grid size"  1.0 1.0 2.0 1.0
 #define pi 3.141592654
 
@@ -785,9 +787,13 @@ COMPAT_VARYING vec2 omega;
 // All parameter floats need to have COMPAT_PRECISION in front of them
 uniform COMPAT_PRECISION float SCANLINE_SINE_COMP_A;
 uniform COMPAT_PRECISION float SCANLINE_SINE_COMP_B;
+uniform COMPAT_PRECISION float SCANLINE_WIDTH;
+uniform COMPAT_PRECISION float SCANLINE_SPACING;
 #else
 #define SCANLINE_SINE_COMP_A 0.0
-#define SCANLINE_SINE_COMP_B 0.15
+#define SCANLINE_SINE_COMP_B 0.65
+#define SCANLINE_WIDTH 1.0
+#define SCANLINE_SPACING 1.0
 #endif
 
 void main()
@@ -795,7 +801,9 @@ void main()
    vec2 sine_comp = vec2(SCANLINE_SINE_COMP_A, SCANLINE_SINE_COMP_B);
    vec3 res = COMPAT_TEXTURE(Source, vTexCoord).xyz;
 
-   float scanline = sine_comp.y * sin(fract(vTexCoord.y*TextureSize.y)*omega.y) + 1.0-sine_comp.y;
+   float scanPhase = fract(vTexCoord.y*TextureSize.y/SCANLINE_SPACING) * pi;
+   float scanProfile = pow(clamp(sin(scanPhase), 0.0, 1.0), SCANLINE_WIDTH);
+   float scanline = 1.0 - sine_comp.y * (1.0 - scanProfile);
    float mask     = sine_comp.x * sin(omega.x)+1.0-sine_comp.x;
    res *= (scanline*mask);
    
@@ -817,6 +825,13 @@ struct FilterProgram
     GLint  locFrameCount  = -1;
     GLint  locFrameDir    = -1;
     GLint  locSampler     = -1;
+    bool   uniformsInitialized = false;
+    bool   paramsInitialized = false;
+    int    cachedSrcW = 0;
+    int    cachedSrcH = 0;
+    int    cachedOutW = 0;
+    int    cachedOutH = 0;
+    VideoFilterSettings cachedSettings;
     struct PLoc { std::string name; GLint loc; float def; };
     std::vector<PLoc> paramLocs;
 };
@@ -934,6 +949,8 @@ static bool buildFilterProgram(FilterProgram& fp, const char* src)
     fp.locFrameCount  = glGetUniformLocation(p, "FrameCount");
     fp.locFrameDir    = glGetUniformLocation(p, "FrameDirection");
     fp.locSampler     = glGetUniformLocation(p, "Texture");
+    fp.uniformsInitialized = false;
+    fp.paramsInitialized = false;
     for (const auto& prm : params)
     {
         GLint loc = glGetUniformLocation(p, prm.name.c_str());
@@ -1034,8 +1051,22 @@ static void ensureFbo(int w, int h)
     g_fboW = w; g_fboH = h;
 }
 
+static float configuredParam(const std::string& name, float def,
+                             const VideoFilterSettings& settings)
+{
+    if (name == "GRID_STRENGTH")
+        return std::clamp(settings.lcdGridStrength, 0.0f, 1.0f);
+    if (name == "SCANLINE_SINE_COMP_B")
+        return std::clamp(settings.scanlineStrength, 0.0f, 1.0f);
+    if (name == "SCANLINE_WIDTH")
+        return std::clamp(settings.scanlineWidth, 0.5f, 2.5f);
+    if (name == "SCANLINE_SPACING")
+        return std::clamp(settings.scanlineSpacing, 1.0f, 3.0f);
+    return def;
+}
+
 static void renderProgram(FilterProgram& fp, GLuint srcTex, int srcW, int srcH,
-                          int outW, int outH)
+                          int outW, int outH, const VideoFilterSettings& settings)
 {
     if (!fp.prog)
         return;
@@ -1049,18 +1080,39 @@ static void renderProgram(FilterProgram& fp, GLuint srcTex, int srcW, int srcH,
     { glClearColor(1.0f, 0.0f, 1.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); }
     glUseProgram(fp.prog);
 
-    float ident[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
-    if (fp.locMVP >= 0) glUniformMatrix4fv(fp.locMVP, 1, GL_FALSE, ident);
-    if (fp.locOutputSize >= 0) glUniform2f(fp.locOutputSize, (float)outW, (float)outH);
-    if (fp.locTextureSize >= 0) glUniform2f(fp.locTextureSize, (float)srcW, (float)srcH);
-    if (fp.locInputSize >= 0) glUniform2f(fp.locInputSize, (float)srcW, (float)srcH);
-    if (fp.locOrigInput >= 0) glUniform2f(fp.locOrigInput, (float)srcW, (float)srcH);
+    bool geometryChanged = !fp.uniformsInitialized ||
+                           fp.cachedSrcW != srcW || fp.cachedSrcH != srcH ||
+                           fp.cachedOutW != outW || fp.cachedOutH != outH;
+    if (geometryChanged)
+    {
+        float ident[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        if (fp.locMVP >= 0) glUniformMatrix4fv(fp.locMVP, 1, GL_FALSE, ident);
+        if (fp.locOutputSize >= 0) glUniform2f(fp.locOutputSize, (float)outW, (float)outH);
+        if (fp.locTextureSize >= 0) glUniform2f(fp.locTextureSize, (float)srcW, (float)srcH);
+        if (fp.locInputSize >= 0) glUniform2f(fp.locInputSize, (float)srcW, (float)srcH);
+        if (fp.locOrigInput >= 0) glUniform2f(fp.locOrigInput, (float)srcW, (float)srcH);
+        if (fp.locFrameDir >= 0) glUniform1i(fp.locFrameDir, 0);
+        if (fp.locSampler >= 0) glUniform1i(fp.locSampler, 0);
+        fp.cachedSrcW = srcW;
+        fp.cachedSrcH = srcH;
+        fp.cachedOutW = outW;
+        fp.cachedOutH = outH;
+        fp.uniformsInitialized = true;
+    }
     if (fp.locFrameCount >= 0) glUniform1i(fp.locFrameCount, (int)g_frame);
-    if (fp.locFrameDir >= 0) glUniform1i(fp.locFrameDir, 0);
-    if (fp.locSampler >= 0) glUniform1i(fp.locSampler, 0);
 
-    for (const auto& pl : fp.paramLocs)
-        glUniform1f(pl.loc, pl.def);
+    bool paramsChanged = !fp.paramsInitialized ||
+                         fp.cachedSettings.lcdGridStrength != settings.lcdGridStrength ||
+                         fp.cachedSettings.scanlineStrength != settings.scanlineStrength ||
+                         fp.cachedSettings.scanlineWidth != settings.scanlineWidth ||
+                         fp.cachedSettings.scanlineSpacing != settings.scanlineSpacing;
+    if (paramsChanged)
+    {
+        for (const auto& pl : fp.paramLocs)
+            glUniform1f(pl.loc, configuredParam(pl.name, pl.def, settings));
+        fp.cachedSettings = settings;
+        fp.paramsInitialized = true;
+    }
 
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, srcTex);
@@ -1081,7 +1133,8 @@ static void renderProgram(FilterProgram& fp, GLuint srcTex, int srcW, int srcH,
 }
 
 uint32_t videoFilterRender(uint32_t srcTex, int srcW, int srcH,
-                           int outW, int outH, int filter)
+                           int outW, int outH, int filter,
+                           const VideoFilterSettings& settings)
 {
     if (!videoFilterUsesPipeline(filter))
         return srcTex;
@@ -1094,6 +1147,6 @@ uint32_t videoFilterRender(uint32_t srcTex, int srcW, int srcH,
         return srcTex;
 
     ++g_frame;
-    renderProgram(*fp, srcTex, srcW, srcH, outW, outH);
+    renderProgram(*fp, srcTex, srcW, srcH, outW, outH, settings);
     return g_fboTex;
 }

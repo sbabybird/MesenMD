@@ -12,6 +12,7 @@
 
 #include <cstdio>
 #include <cstdint>
+#include <cmath>
 #include <string>
 #include <vector>
 #include <deque>
@@ -25,7 +26,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.9"
+#define MESENMD_VERSION "1.3.10"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -246,6 +247,10 @@ struct Config
     bool showFps = false;
     bool audioEnabled = true;
     int  videoFilter = 0;          // 0=None 1=Bilinear 2=LCD Grid 3=CRT 4=Scanlines
+    float lcdGridStrength = 0.08f;
+    float scanlineStrength = 0.65f;
+    float scanlineWidth = 1.0f;
+    float scanlineSpacing = 1.0f;
     bool maskEnabled = false;      // draw a console illustration in the side bars
     int  maskType = 0;             // 0=MD Model 1, 1=MD Model 2, 2=Genesis
     bool autoSaveState = true;    // save game state on close
@@ -395,15 +400,52 @@ static bool g_audioRunning = false;
 static constexpr size_t kRewindMemoryLimitBytes = 64u * 1024u * 1024u;
 static constexpr size_t kRewindMaxSnapshots = 600;
 static constexpr int kRewindCaptureIntervalFrames = 6;
+static constexpr size_t kRewindBufferPoolLimitBytes = 16u * 1024u * 1024u;
+static constexpr size_t kRewindBufferPoolMaxEntries = 8;
 static std::deque<std::vector<uint8_t>> g_rewindHistory;
+static std::vector<std::vector<uint8_t>> g_rewindBufferPool;
 static size_t g_rewindHistoryBytes = 0;
+static size_t g_rewindBufferPoolBytes = 0;
 static int g_rewindFrameCounter = 0;
+static bool g_fastForwardHistorySuspended = false;
+
+static std::vector<uint8_t> acquireRewindBuffer()
+{
+    if (g_rewindBufferPool.empty())
+        return {};
+
+    std::vector<uint8_t> state = std::move(g_rewindBufferPool.back());
+    g_rewindBufferPool.pop_back();
+    g_rewindBufferPoolBytes -= state.capacity();
+    return state;
+}
+
+static void recycleRewindBuffer(std::vector<uint8_t>&& state)
+{
+    size_t capacity = state.capacity();
+    if (capacity == 0 ||
+        g_rewindBufferPool.size() >= kRewindBufferPoolMaxEntries ||
+        capacity > kRewindBufferPoolLimitBytes ||
+        g_rewindBufferPoolBytes > kRewindBufferPoolLimitBytes - capacity)
+    {
+        return;
+    }
+
+    g_rewindBufferPoolBytes += capacity;
+    g_rewindBufferPool.push_back(std::move(state));
+}
 
 static void clearRewindHistory()
 {
+    while (!g_rewindHistory.empty())
+    {
+        recycleRewindBuffer(std::move(g_rewindHistory.front()));
+        g_rewindHistory.pop_front();
+    }
     g_rewindHistory.clear();
     g_rewindHistoryBytes = 0;
     g_rewindFrameCounter = 0;
+    g_fastForwardHistorySuspended = false;
 }
 
 static bool captureRewindState()
@@ -411,10 +453,13 @@ static bool captureRewindState()
     if (!g_emu.gameLoaded())
         return false;
 
-    std::vector<uint8_t> state;
+    std::vector<uint8_t> state = acquireRewindBuffer();
     if (!g_emu.captureState(state) || state.empty() ||
         state.size() > kRewindMemoryLimitBytes)
+    {
+        recycleRewindBuffer(std::move(state));
         return false;
+    }
 
     g_rewindHistoryBytes += state.size();
     g_rewindHistory.push_back(std::move(state));
@@ -423,6 +468,7 @@ static bool captureRewindState()
             g_rewindHistoryBytes > kRewindMemoryLimitBytes))
     {
         g_rewindHistoryBytes -= g_rewindHistory.front().size();
+        recycleRewindBuffer(std::move(g_rewindHistory.front()));
         g_rewindHistory.pop_front();
     }
     return true;
@@ -444,7 +490,7 @@ static void noteEmulatedFrame()
     captureRewindState();
 }
 
-static void runTrackedFrame()
+static void runTrackedFrame(bool capture = true)
 {
     if (g_emu.paused())
     {
@@ -452,7 +498,8 @@ static void runTrackedFrame()
         return;
     }
     g_emu.runFrame();
-    noteEmulatedFrame();
+    if (capture)
+        noteEmulatedFrame();
 }
 
 static bool stepTrackedFrame()
@@ -472,6 +519,7 @@ static bool restoreRewindState()
     if (!g_emu.restoreState(target))
         return false;
     g_rewindHistoryBytes -= g_rewindHistory.back().size();
+    recycleRewindBuffer(std::move(g_rewindHistory.back()));
     g_rewindHistory.pop_back();
 
     // Refresh the framebuffer from the restored state without changing pause mode.
@@ -507,7 +555,6 @@ static bool   g_homePrevConfirm = false;
 static bool   g_homePrevDelete  = false;
 static bool   g_running = true;
 static bool   g_quitSaved = false;
-static Uint64 g_lastThumbMs = 0;
 static Uint64 g_lastThemeCheckMs = 0;
 static int   g_lastAppliedDark = -1;
 static ImVec4 g_clearColor(0.02f, 0.02f, 0.03f, 1.0f);
@@ -642,6 +689,10 @@ static void saveConfig()
     ss << "showFps=" << (g_cfg.showFps ? 1 : 0) << "\n";
     ss << "audioEnabled=" << (g_cfg.audioEnabled ? 1 : 0) << "\n";
     ss << "videoFilter=" << g_cfg.videoFilter << "\n";
+    ss << "lcdGridStrength=" << g_cfg.lcdGridStrength << "\n";
+    ss << "scanlineStrength=" << g_cfg.scanlineStrength << "\n";
+    ss << "scanlineWidth=" << g_cfg.scanlineWidth << "\n";
+    ss << "scanlineSpacing=" << g_cfg.scanlineSpacing << "\n";
     ss << "maskEnabled=" << (g_cfg.maskEnabled ? 1 : 0) << "\n";
     ss << "maskType=" << g_cfg.maskType << "\n";
     ss << "autoSaveState=" << (g_cfg.autoSaveState ? 1 : 0) << "\n";
@@ -722,6 +773,14 @@ static void loadConfig()
         else if (key == "showFps")     g_cfg.showFps = std::atoi(val.c_str()) != 0;
         else if (key == "audioEnabled") g_cfg.audioEnabled = std::atoi(val.c_str()) != 0;
         else if (key == "videoFilter") g_cfg.videoFilter = std::atoi(val.c_str());
+        else if (key == "lcdGridStrength")
+            g_cfg.lcdGridStrength = std::clamp((float)std::atof(val.c_str()), 0.0f, 1.0f);
+        else if (key == "scanlineStrength")
+            g_cfg.scanlineStrength = std::clamp((float)std::atof(val.c_str()), 0.0f, 1.0f);
+        else if (key == "scanlineWidth")
+            g_cfg.scanlineWidth = std::clamp((float)std::atof(val.c_str()), 0.5f, 2.5f);
+        else if (key == "scanlineSpacing")
+            g_cfg.scanlineSpacing = std::clamp((float)std::atof(val.c_str()), 1.0f, 3.0f);
         else if (key == "maskEnabled") g_cfg.maskEnabled = std::atoi(val.c_str()) != 0;
         else if (key == "maskType") g_cfg.maskType = std::atoi(val.c_str());
         else if (key == "autoSaveState") g_cfg.autoSaveState = std::atoi(val.c_str()) != 0;
@@ -2500,7 +2559,32 @@ static void drawVideoSettings()
     ImGui::SetNextWindowSize(ImVec2(420, 320), ImGuiCond_FirstUseEver);
     if (ImGui::Begin(tr("Video", "视频"), &g_showVideo))
     {
-        ImGui::Combo(tr("Video filter", "视频滤镜"), &g_cfg.videoFilter, comboVideoFilter());
+        if (ImGui::Combo(tr("Video filter", "视频滤镜"), &g_cfg.videoFilter, comboVideoFilter()))
+            saveConfig();
+
+        if (g_cfg.videoFilter == (int)VideoFilter::LcdGrid)
+        {
+            ImGui::SliderFloat(tr("LCD grid strength", "LCD 网格强度"),
+                               &g_cfg.lcdGridStrength, 0.0f, 1.0f, "%.2f");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                saveConfig();
+        }
+        else if (g_cfg.videoFilter == (int)VideoFilter::Scanlines)
+        {
+            ImGui::SliderFloat(tr("Scanline strength", "扫描线强度"),
+                               &g_cfg.scanlineStrength, 0.0f, 1.0f, "%.2f");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                saveConfig();
+            ImGui::SliderFloat(tr("Scanline width", "扫描线宽度"),
+                               &g_cfg.scanlineWidth, 0.5f, 2.5f, "%.2f");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                saveConfig();
+            ImGui::SliderFloat(tr("Scanline spacing", "扫描线间距"),
+                               &g_cfg.scanlineSpacing, 1.0f, 3.0f, "%.1f");
+            if (ImGui::IsItemDeactivatedAfterEdit())
+                saveConfig();
+        }
+
         ImGui::Combo(tr("Aspect ratio", "宽高比"), &g_cfg.aspectRatio, comboAspectRatio());
         ImGui::Separator();
         if (ImGui::Checkbox(tr("Show side mask", "显示侧边遮罩"), &g_cfg.maskEnabled))
@@ -4081,7 +4165,20 @@ static void drawViewport()
 
     GLuint displayTex = g_tex;
     if (g_cfg.videoFilter >= 2)
-        displayTex = videoFilterRender(g_tex, baseW, baseH, (int)destW, (int)destH, g_cfg.videoFilter);
+    {
+        ImGuiIO& io = ImGui::GetIO();
+        float scaleX = io.DisplayFramebufferScale.x > 0.0f ? io.DisplayFramebufferScale.x : 1.0f;
+        float scaleY = io.DisplayFramebufferScale.y > 0.0f ? io.DisplayFramebufferScale.y : 1.0f;
+        int filterW = std::max(1, (int)std::lround(destW * scaleX));
+        int filterH = std::max(1, (int)std::lround(destH * scaleY));
+        VideoFilterSettings settings;
+        settings.lcdGridStrength = g_cfg.lcdGridStrength;
+        settings.scanlineStrength = g_cfg.scanlineStrength;
+        settings.scanlineWidth = g_cfg.scanlineWidth;
+        settings.scanlineSpacing = g_cfg.scanlineSpacing;
+        displayTex = videoFilterRender(g_tex, baseW, baseH, filterW, filterH,
+                                       g_cfg.videoFilter, settings);
+    }
     if (g_cfg.maskEnabled)
         drawSideMask(winPos, winSize, drawPos, imgSize);
     ImGui::SetCursorScreenPos(drawPos);
@@ -4542,27 +4639,38 @@ int main(int argc, char** argv)
         {
             rewind = rewindHeld();
             fastForward = !rewind && !g_emu.paused() && fastForwardHeld();
-            if (rewind)
-            {
-                suspendAudio();
-                restoreRewindState();
-            }
-            else if (fastForward)
+            if (fastForward)
             {
                 suspendAudio();
                 int frameCount = (g_cfg.fastForwardSpeed <= 0)
                     ? 16 : std::max(1, std::min(16, g_cfg.fastForwardSpeed));
                 for (int i = 0; i < frameCount; ++i)
-                    runTrackedFrame();
+                    runTrackedFrame(false);
+                g_fastForwardHistorySuspended = true;
             }
             else
             {
-                if (g_audioDev && !g_emu.paused() && !g_audioRunning)
-                    resumeAudio();
-                if (g_audioRunning)
-                    pumpAudio();
+                if (g_fastForwardHistorySuspended)
+                {
+                    g_fastForwardHistorySuspended = false;
+                    g_rewindFrameCounter = 0;
+                    captureRewindState();
+                }
+
+                if (rewind)
+                {
+                    suspendAudio();
+                    restoreRewindState();
+                }
                 else
-                    runTrackedFrame();
+                {
+                    if (g_audioDev && !g_emu.paused() && !g_audioRunning)
+                        resumeAudio();
+                    if (g_audioRunning)
+                        pumpAudio();
+                    else
+                        runTrackedFrame();
+                }
             }
         }
 
@@ -4571,15 +4679,6 @@ int main(int argc, char** argv)
         ImGui::NewFrame();
 
         updateVideoTexture();
-        if (g_emu.gameLoaded())
-        {
-            Uint64 now = SDL_GetTicks64();
-            if (now - g_lastThumbMs > 10000)
-            {
-                saveThumbnail();
-                g_lastThumbMs = now;
-            }
-        }
 
         Uint64 now2 = SDL_GetTicks64();
         if (now2 - g_lastThemeCheckMs > 1000)

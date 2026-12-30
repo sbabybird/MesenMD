@@ -47,6 +47,7 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 - [x] UI localization: English / Chinese (defaults to the system language; switchable under `Config -> Language`)
 - [x] Fullscreen toggle (F11)
 - [x] Video filters: LCD Grid / CRT / Scanlines (official RetroArch GLSL shaders)
+- [x] Adjustable LCD grid strength and scanline strength, width, and spacing
 - [x] Auto-save / auto-load game state (toggled separately on close / open; home-page clicks always resume)
 - [x] Auto-save / auto-load SRAM (battery) saves as a `.srm` file on close / open
 - [x] Hold-to fast-forward (default Tab / RT) and rewind (default Backspace / LT), plus frame step (default N)

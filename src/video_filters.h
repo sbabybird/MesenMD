@@ -16,6 +16,14 @@ enum class VideoFilter
     Count
 };
 
+struct VideoFilterSettings
+{
+    float lcdGridStrength = 0.08f;
+    float scanlineStrength = 0.65f;
+    float scanlineWidth = 1.0f;
+    float scanlineSpacing = 1.0f;
+};
+
 const char* videoFilterName(int filter);
 int         videoFilterCount();
 
@@ -30,4 +38,5 @@ bool videoFilterUsesPipeline(int filter);
 // display. If the filter does not use the pipeline, srcTex is returned as-is so
 // the caller can draw it directly (texture filtering already set by the caller).
 uint32_t videoFilterRender(uint32_t srcTex, int srcW, int srcH,
-                           int outW, int outH, int filter);
+                           int outW, int outH, int filter,
+                           const VideoFilterSettings& settings);
