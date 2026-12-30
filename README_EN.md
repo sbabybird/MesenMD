@@ -49,7 +49,7 @@ A Sega Mega Drive / Genesis emulator front-end whose look and behavior are model
 - [x] Video filters: LCD Grid / CRT / Scanlines (official RetroArch GLSL shaders)
 - [x] Auto-save / auto-load game state (toggled separately on close / open; home-page clicks always resume)
 - [x] Auto-save / auto-load SRAM (battery) saves as a `.srm` file on close / open
-- [x] Fast-forward (default Tab, 2x / 4x / 8x / unlimited) and frame step (default N)
+- [x] Hold-to fast-forward (default Tab / RT) and rewind (default Backspace / LT), plus frame step (default N)
 - [x] State manager: auto slot + slots 1-10 with snapshots, timestamps, sizes, import / export
 - [x] Screenshots: default hotkey P, PNG files saved to the `screenshots` folder next to the exe
 - [x] Cheats: Game Genie and PAR / patch formats, saved per game, individually enable / disable
@@ -180,6 +180,7 @@ You can also use `File -> Open ROM...` (Ctrl+O) to pick `.md / .bin / .gen / .sm
 | Shift+F1 - F10 | Quick-save state slot 1-10 |
 | F12 | Reset game |
 | Tab | Hold to fast-forward (2x / 4x / 8x / unlimited) |
+| Backspace | Hold to rewind (short in-memory history) |
 | N | Frame step while paused |
 | P | Take screenshot |
 | Space | Pause / Resume |
@@ -201,8 +202,10 @@ You can also use `File -> Open ROM...` (Ctrl+O) to pick `.md / .bin / .gen / .sm
 | Quit Program | Select + Start |
 | Pause | Select + A |
 | Fullscreen | Select + B |
+| Fast Forward | RT (hold) |
+| Rewind | LT (hold) |
 
-To rebind: in the Hotkeys tab, click Rebind, hold the modifier first, then press the target button; press `Esc` to cancel.
+To rebind: in the Hotkeys tab, click Rebind, hold the modifier first, then press the target button or trigger; press `Esc` to cancel.
 
 ---
 
@@ -212,7 +215,7 @@ To rebind: in the Hotkeys tab, click Rebind, hold the modifier first, then press
 
 - **Keyboard**: bind several keys per action (arrow keys and WASD can both move); click a binding to add / remove / rebind, press `Esc` to cancel, `x` to delete, `+ Add` to add a key, `Reset All` to restore defaults.
 - **Gamepads**: pick the connected device, assign it to Player 1 / Player 2, and rebind each action. A live **Active input** readout plus an **Input diagnostics** panel show exactly which physical button / stick / D-pad is pressed, so an unfamiliar DirectInput pad is easy to map.
-- **Hotkeys**: rebind controller shortcut combos (modifier + button) for save/load state, reset, exit game, quit program, pause and fullscreen.
+- **Hotkeys**: rebind controller shortcut combos (modifier + button) or trigger axes for save/load state, reset, exit game, quit program, pause, fullscreen, fast-forward and rewind.
 
 Gamepad notes:
 

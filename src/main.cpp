@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <deque>
 #include <map>
 #include <fstream>
 #include <sstream>
@@ -24,7 +25,7 @@
 #include "emulator.h"
 #include "video_filters.h"
 
-#define MESENMD_VERSION "1.3.8"
+#define MESENMD_VERSION "1.3.9"
 #define MESENMD_AUTHOR    "sbabybird"
 #define MESENMD_REPO_URL  "https://github.com/sbabybird/MesenMD"
 
@@ -52,14 +53,14 @@ const char* g_scancodeNames[SDL_NUM_SCANCODES] = { nullptr };
 enum HotkeyID
 {
     HK_SAVE, HK_LOAD, HK_RESET, HK_EXIT_GAME, HK_QUIT, HK_PAUSE, HK_FULLSCREEN,
-    HK_FAST_FORWARD, HK_FRAME_STEP, HK_SCREENSHOT,
+    HK_FAST_FORWARD, HK_FRAME_STEP, HK_SCREENSHOT, HK_REWIND,
     HK_COUNT
 };
 
 const char* g_hotkeyNamesEnglish[HK_COUNT] =
 {
     "Save State", "Load State", "Reset", "Exit Game", "Quit Program", "Pause", "Fullscreen",
-    "Fast Forward", "Frame Step", "Screenshot"
+    "Fast Forward", "Frame Step", "Screenshot", "Rewind"
 };
 const char* g_hotkeyNamesChinese[HK_COUNT] =
 {
@@ -72,7 +73,8 @@ const char* g_hotkeyNamesChinese[HK_COUNT] =
     "全屏",
     "快进",
     "逐帧",
-    "截图"
+    "截图",
+    "快退"
 };
 
 static const SDL_GameControllerButton g_defaultHotkeyMod[HK_COUNT] =
@@ -86,7 +88,8 @@ static const SDL_GameControllerButton g_defaultHotkeyMod[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_BACK,        // Fullscreen  (Select + B)
     SDL_CONTROLLER_BUTTON_INVALID,     // Fast Forward
     SDL_CONTROLLER_BUTTON_INVALID,     // Frame Step
-    SDL_CONTROLLER_BUTTON_INVALID      // Screenshot
+    SDL_CONTROLLER_BUTTON_INVALID,     // Screenshot
+    SDL_CONTROLLER_BUTTON_INVALID      // Rewind
 };
 static const SDL_GameControllerButton g_defaultHotkeyButton[HK_COUNT] =
 {
@@ -99,7 +102,22 @@ static const SDL_GameControllerButton g_defaultHotkeyButton[HK_COUNT] =
     SDL_CONTROLLER_BUTTON_B,             // Fullscreen  (Select + B)
     SDL_CONTROLLER_BUTTON_INVALID,       // Fast Forward
     SDL_CONTROLLER_BUTTON_INVALID,       // Frame Step
-    SDL_CONTROLLER_BUTTON_INVALID        // Screenshot
+    SDL_CONTROLLER_BUTTON_INVALID,       // Screenshot
+    SDL_CONTROLLER_BUTTON_INVALID        // Rewind
+};
+static const SDL_GameControllerAxis g_defaultHotkeyAxis[HK_COUNT] =
+{
+    SDL_CONTROLLER_AXIS_INVALID,          // Save State
+    SDL_CONTROLLER_AXIS_INVALID,          // Load State
+    SDL_CONTROLLER_AXIS_INVALID,          // Reset
+    SDL_CONTROLLER_AXIS_INVALID,          // Exit Game
+    SDL_CONTROLLER_AXIS_INVALID,          // Quit Program
+    SDL_CONTROLLER_AXIS_INVALID,          // Pause
+    SDL_CONTROLLER_AXIS_INVALID,          // Fullscreen
+    SDL_CONTROLLER_AXIS_TRIGGERRIGHT,     // Fast Forward (hold RT)
+    SDL_CONTROLLER_AXIS_INVALID,          // Frame Step
+    SDL_CONTROLLER_AXIS_INVALID,          // Screenshot
+    SDL_CONTROLLER_AXIS_TRIGGERLEFT       // Rewind (hold LT)
 };
 
 #define MAX_HOTKEY_KEYS_PER_ACTION 16
@@ -141,9 +159,11 @@ static const HotkeyKey g_defaultHotkeyKeys[HK_COUNT][MAX_HOTKEY_KEYS_PER_ACTION]
     // Frame Step
     { {SDL_SCANCODE_N, 0, 0} },
     // Screenshot
-    { {SDL_SCANCODE_P, 0, 0} }
+    { {SDL_SCANCODE_P, 0, 0} },
+    // Rewind (hold)
+    { {SDL_SCANCODE_BACKSPACE, 0, 0} }
 };
-static const int g_defaultHotkeyKeyCount[HK_COUNT] = {10, 10, 1, 1, 1, 1, 1, 1, 1, 1};
+static const int g_defaultHotkeyKeyCount[HK_COUNT] = {10, 10, 1, 1, 1, 1, 1, 1, 1, 1, 1};
 
 #define MAX_KEYS_PER_ACTION 8
 #define MAX_PAD_BINDINGS_PER_ACTION 8
@@ -254,6 +274,7 @@ struct Config
     bool hotkeyEnabled[HK_COUNT];
     SDL_GameControllerButton hotkeyMod[HK_COUNT];
     SDL_GameControllerButton hotkeyButton[HK_COUNT];
+    SDL_GameControllerAxis hotkeyAxis[HK_COUNT];
     HotkeyKey hotkeyKeys[HK_COUNT][MAX_HOTKEY_KEYS_PER_ACTION];
     int  hotkeyKeyCount[HK_COUNT];
     std::map<std::string, PadMap> padMaps;
@@ -275,6 +296,7 @@ struct Config
             hotkeyEnabled[h] = true;
             hotkeyMod[h] = g_defaultHotkeyMod[h];
             hotkeyButton[h] = g_defaultHotkeyButton[h];
+            hotkeyAxis[h] = g_defaultHotkeyAxis[h];
         }
         for (int h = 0; h < HK_COUNT; ++h)
         {
@@ -369,6 +391,93 @@ static SDL_GLContext g_glContext= nullptr;
 static SDL_AudioDeviceID g_audioDev = 0;
 static int  g_audioRate = 0;
 static bool g_audioRunning = false;
+
+static constexpr size_t kRewindMemoryLimitBytes = 64u * 1024u * 1024u;
+static constexpr size_t kRewindMaxSnapshots = 600;
+static constexpr int kRewindCaptureIntervalFrames = 6;
+static std::deque<std::vector<uint8_t>> g_rewindHistory;
+static size_t g_rewindHistoryBytes = 0;
+static int g_rewindFrameCounter = 0;
+
+static void clearRewindHistory()
+{
+    g_rewindHistory.clear();
+    g_rewindHistoryBytes = 0;
+    g_rewindFrameCounter = 0;
+}
+
+static bool captureRewindState()
+{
+    if (!g_emu.gameLoaded())
+        return false;
+
+    std::vector<uint8_t> state;
+    if (!g_emu.captureState(state) || state.empty() ||
+        state.size() > kRewindMemoryLimitBytes)
+        return false;
+
+    g_rewindHistoryBytes += state.size();
+    g_rewindHistory.push_back(std::move(state));
+    while (!g_rewindHistory.empty() &&
+           (g_rewindHistory.size() > kRewindMaxSnapshots ||
+            g_rewindHistoryBytes > kRewindMemoryLimitBytes))
+    {
+        g_rewindHistoryBytes -= g_rewindHistory.front().size();
+        g_rewindHistory.pop_front();
+    }
+    return true;
+}
+
+static void resetRewindHistory()
+{
+    clearRewindHistory();
+    captureRewindState();
+}
+
+static void noteEmulatedFrame()
+{
+    if (!g_emu.gameLoaded())
+        return;
+    if (++g_rewindFrameCounter < kRewindCaptureIntervalFrames)
+        return;
+    g_rewindFrameCounter = 0;
+    captureRewindState();
+}
+
+static void runTrackedFrame()
+{
+    if (g_emu.paused())
+    {
+        g_emu.runFrame();
+        return;
+    }
+    g_emu.runFrame();
+    noteEmulatedFrame();
+}
+
+static bool stepTrackedFrame()
+{
+    if (!g_emu.stepFrame())
+        return false;
+    noteEmulatedFrame();
+    return true;
+}
+
+static bool restoreRewindState()
+{
+    if (g_rewindHistory.size() < 2)
+        return false;
+
+    const std::vector<uint8_t>& target = g_rewindHistory[g_rewindHistory.size() - 2];
+    if (!g_emu.restoreState(target))
+        return false;
+    g_rewindHistoryBytes -= g_rewindHistory.back().size();
+    g_rewindHistory.pop_back();
+
+    // Refresh the framebuffer from the restored state without changing pause mode.
+    g_emu.stepFrame();
+    return true;
+}
 
 static GLuint g_tex = 0;
 static int g_texW = 0, g_texH = 0;
@@ -575,6 +684,7 @@ static void saveConfig()
         ss << "hotkeyEnabled" << h << "=" << (g_cfg.hotkeyEnabled[h] ? 1 : 0) << "\n";
         ss << "hotkeyMod" << h << "=" << (int)g_cfg.hotkeyMod[h] << "\n";
         ss << "hotkeyButton" << h << "=" << (int)g_cfg.hotkeyButton[h] << "\n";
+        ss << "hotkeyAxis" << h << "=" << (int)g_cfg.hotkeyAxis[h] << "\n";
     }
     for (int h = 0; h < HK_COUNT; ++h)
         for (int k = 0; k < g_cfg.hotkeyKeyCount[h]; ++k)
@@ -671,6 +781,12 @@ static void loadConfig()
             int h = -1;
             if (sscanf(key.c_str() + 12, "%d", &h) == 1 && h >= 0 && h < HK_COUNT)
                 g_cfg.hotkeyButton[h] = (SDL_GameControllerButton)std::atoi(val.c_str());
+        }
+        else if (key.rfind("hotkeyAxis", 0) == 0)
+        {
+            int h = -1;
+            if (sscanf(key.c_str() + 10, "%d", &h) == 1 && h >= 0 && h < HK_COUNT)
+                g_cfg.hotkeyAxis[h] = (SDL_GameControllerAxis)std::atoi(val.c_str());
         }
         else if (key.rfind("hotkeyKeyMod", 0) == 0)
         {
@@ -1008,6 +1124,7 @@ static bool loadStateSlot(int slot)
     std::string path = statePathForSlot(slot);
     if (path.empty() || !fileExists(path) || !g_emu.loadState(path))
         return false;
+    resetRewindHistory();
     g_emu.setLastMessage("State loaded.");
     return true;
 }
@@ -1114,6 +1231,7 @@ static void saveSession()
 static void closeGame()
 {
     saveSession();
+    clearRewindHistory();
     g_emu.unloadGame();
     stopAudio();
     if (SDL_GetWindowFlags(g_window) & SDL_WINDOW_FULLSCREEN_DESKTOP)
@@ -1170,7 +1288,7 @@ static void resumeAudio()
     size_t target = audioTargetBytes();
     for (int i = 0; i < 8 && SDL_GetQueuedAudioSize(g_audioDev) < target; ++i)
     {
-        g_emu.runFrame();
+        runTrackedFrame();
         queueEmulatorAudio();
     }
     SDL_PauseAudioDevice(g_audioDev, 0);
@@ -1184,7 +1302,7 @@ static void pumpAudio()
     size_t target = audioTargetBytes();
     for (int i = 0; i < 8 && SDL_GetQueuedAudioSize(g_audioDev) < target; ++i)
     {
-        g_emu.runFrame();
+        runTrackedFrame();
         queueEmulatorAudio();
     }
 }
@@ -1501,6 +1619,7 @@ static void loadRom(const std::string& path, bool resumeState = false)
     startAudio(g_emu.sampleRate());
     addRecent(resolved);
     loadStateForRom(resumeState);
+    resetRewindHistory();
     resumeAudio();
     SDL_SetWindowTitle(g_window, ("MesenMD - " + resolved).c_str());
 }
@@ -1941,6 +2060,20 @@ static const char* buttonName(SDL_GameControllerButton b)
     }
 }
 
+static const char* controllerAxisName(SDL_GameControllerAxis axis)
+{
+    switch (axis)
+    {
+        case SDL_CONTROLLER_AXIS_LEFTX:        return "LX";
+        case SDL_CONTROLLER_AXIS_LEFTY:        return "LY";
+        case SDL_CONTROLLER_AXIS_RIGHTX:       return "RX";
+        case SDL_CONTROLLER_AXIS_RIGHTY:       return "RY";
+        case SDL_CONTROLLER_AXIS_TRIGGERLEFT:  return "LT";
+        case SDL_CONTROLLER_AXIS_TRIGGERRIGHT: return "RT";
+        default: return "?";
+    }
+}
+
 static const char* hotkeyName(int h)
 {
     if (h < 0 || h >= HK_COUNT) return "?";
@@ -1961,8 +2094,16 @@ static void frameStep()
         return;
     if (!g_emu.paused())
         togglePause();
-    if (g_emu.stepFrame())
+    if (stepTrackedFrame())
         g_emu.setLastMessage("Frame step.");
+}
+
+static void resetGame()
+{
+    if (!g_emu.gameLoaded())
+        return;
+    g_emu.reset();
+    resetRewindHistory();
 }
 
 static void triggerHotkey(int h, int slot = 1)
@@ -1979,7 +2120,7 @@ static void triggerHotkey(int h, int slot = 1)
                 loadStateSlot(slot > 0 ? slot : 1);
             break;
         case HK_RESET:
-            if (inGame) g_emu.reset();
+            if (inGame) resetGame();
             break;
         case HK_EXIT_GAME:
             if (inGame) closeGame();
@@ -2001,6 +2142,8 @@ static void triggerHotkey(int h, int slot = 1)
         case HK_SCREENSHOT:
             if (inGame)
                 saveScreenshot();
+            break;
+        case HK_REWIND:
             break;
     }
 }
@@ -2032,9 +2175,18 @@ static Uint16 normalizeHotkeyMod(Uint16 mod)
     return out;
 }
 
-static bool fastForwardHeld()
+static bool controllerHotkeyAxisActive(const Pad& pad, SDL_GameControllerAxis axis)
 {
-    const int h = HK_FAST_FORWARD;
+    if (!pad.gc || axis == SDL_CONTROLLER_AXIS_INVALID || axis >= SDL_CONTROLLER_AXIS_MAX)
+        return false;
+    int value = SDL_GameControllerGetAxis(pad.gc, axis);
+    if (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT || axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
+        return value > 12000;
+    return value < -20000 || value > 20000;
+}
+
+static bool heldHotkey(int h)
+{
     if (!g_cfg.hotkeyEnabled[h])
         return false;
 
@@ -2048,10 +2200,12 @@ static bool fastForwardHeld()
             return true;
     }
 
-    if (g_cfg.hotkeyButton[h] == SDL_CONTROLLER_BUTTON_INVALID)
-        return false;
     for (const Pad& pad : g_pads)
     {
+        if (controllerHotkeyAxisActive(pad, g_cfg.hotkeyAxis[h]))
+            return true;
+        if (g_cfg.hotkeyButton[h] == SDL_CONTROLLER_BUTTON_INVALID)
+            continue;
         if (!pad.gc || !SDL_GameControllerGetButton(pad.gc, g_cfg.hotkeyButton[h]))
             continue;
         if (g_cfg.hotkeyMod[h] == SDL_CONTROLLER_BUTTON_INVALID ||
@@ -2059,6 +2213,16 @@ static bool fastForwardHeld()
             return true;
     }
     return false;
+}
+
+static bool fastForwardHeld()
+{
+    return heldHotkey(HK_FAST_FORWARD);
+}
+
+static bool rewindHeld()
+{
+    return heldHotkey(HK_REWIND);
 }
 
 static bool handleKeyboardHotkey(SDL_Scancode sc, Uint16 mod)
@@ -2103,6 +2267,7 @@ static void handleControllerButton(SDL_GameController* gc, SDL_GameControllerBut
         }
         g_cfg.hotkeyMod[g_rebindHotkey] = mod;
         g_cfg.hotkeyButton[g_rebindHotkey] = button;
+        g_cfg.hotkeyAxis[g_rebindHotkey] = SDL_CONTROLLER_AXIS_INVALID;
         g_cfg.hotkeyEnabled[g_rebindHotkey] = true;
         g_rebindHotkey = -1;
         g_rebindPendingMod = SDL_CONTROLLER_BUTTON_INVALID;
@@ -2127,6 +2292,25 @@ static void handleControllerButton(SDL_GameController* gc, SDL_GameControllerBut
         triggerHotkey(h);
         return;
     }
+}
+
+static void handleControllerAxis(SDL_GameController* gc, SDL_GameControllerAxis axis, Sint16 value)
+{
+    if (g_rebindHotkey < 0 || !gc)
+        return;
+    bool active = (axis == SDL_CONTROLLER_AXIS_TRIGGERLEFT ||
+                   axis == SDL_CONTROLLER_AXIS_TRIGGERRIGHT)
+        ? value > 12000 : (value < -20000 || value > 20000);
+    if (!active)
+        return;
+
+    g_cfg.hotkeyMod[g_rebindHotkey] = SDL_CONTROLLER_BUTTON_INVALID;
+    g_cfg.hotkeyButton[g_rebindHotkey] = SDL_CONTROLLER_BUTTON_INVALID;
+    g_cfg.hotkeyAxis[g_rebindHotkey] = axis;
+    g_cfg.hotkeyEnabled[g_rebindHotkey] = true;
+    g_rebindHotkey = -1;
+    g_rebindPendingMod = SDL_CONTROLLER_BUTTON_INVALID;
+    saveConfig();
 }
 
 // ---------------------------------------------------------------------------
@@ -2190,7 +2374,7 @@ static void drawMainMenu()
                 if (ImGui::MenuItem(g_emu.paused() ? tr("Resume", "继续") : tr("Pause", "暂停"), "Space"))
                     togglePause();
                 if (ImGui::MenuItem(tr("Reset", "重置"), "F12"))
-                    g_emu.reset();
+                    resetGame();
                 if (ImGui::MenuItem(tr("Frame Step", "逐帧"), "N"))
                     frameStep();
                 if (ImGui::MenuItem(tr("Take Screenshot", "截图"), "P"))
@@ -2301,7 +2485,9 @@ static void drawStatusBar()
         ImGui::TextUnformatted(tr("No game loaded", "未加载游戏"));
     if (g_emu.paused())
         ImGui::SameLine(), ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.2f, 1.0f), tr("[PAUSED]", "[暂停]"));
-    if (g_emu.gameLoaded() && !g_emu.paused() && fastForwardHeld())
+    if (g_emu.gameLoaded() && rewindHeld())
+        ImGui::SameLine(), ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.25f, 1.0f), tr("[REWIND]", "[快退]"));
+    else if (g_emu.gameLoaded() && !g_emu.paused() && fastForwardHeld())
         ImGui::SameLine(), ImGui::TextColored(ImVec4(0.4f, 0.85f, 1.0f, 1.0f), tr("[FAST]", "[快进]"));
     ImGui::SameLine();
     ImGui::TextUnformatted(g_emu.lastMessage().c_str());
@@ -3003,7 +3189,8 @@ static void drawGamepadTab()
 
 static void drawGamepadHotkeysTab()
 {
-    ImGui::TextWrapped(tr("Hold modifier + press button. Esc cancels rebinding.", "按住修饰键再按按钮。Esc 取消重绑。"));
+    ImGui::TextWrapped(tr("Hold modifier + press button or trigger. Esc cancels rebinding.",
+                          "按住修饰键再按按钮或扳机。Esc 取消重绑。"));
     if (ImGui::Button(tr("Reset Hotkeys", "重置快捷键")))
     {
         for (int h = 0; h < HK_COUNT; ++h)
@@ -3011,6 +3198,7 @@ static void drawGamepadHotkeysTab()
             g_cfg.hotkeyEnabled[h] = true;
             g_cfg.hotkeyMod[h] = g_defaultHotkeyMod[h];
             g_cfg.hotkeyButton[h] = g_defaultHotkeyButton[h];
+            g_cfg.hotkeyAxis[h] = g_defaultHotkeyAxis[h];
         }
         saveConfig();
     }
@@ -3021,7 +3209,7 @@ static void drawGamepadHotkeysTab()
     {
         ImGui::TableSetupColumn(tr("Action", "操作"));
         ImGui::TableSetupColumn(tr("Modifier", "修饰键"));
-        ImGui::TableSetupColumn(tr("Button", "按钮"));
+        ImGui::TableSetupColumn(tr("Input", "输入"));
         ImGui::TableSetupColumn(tr("Rebind", "重新绑定"));
         ImGui::TableHeadersRow();
         for (int h = 0; h < HK_COUNT; ++h)
@@ -3032,11 +3220,15 @@ static void drawGamepadHotkeysTab()
             ImGui::SameLine();
             ImGui::Text("%s", hotkeyName(h));
             ImGui::TableSetColumnIndex(1);
-            const char* mname = (g_cfg.hotkeyMod[h] == SDL_CONTROLLER_BUTTON_INVALID)
+            const char* mname = (g_cfg.hotkeyAxis[h] != SDL_CONTROLLER_AXIS_INVALID ||
+                                 g_cfg.hotkeyMod[h] == SDL_CONTROLLER_BUTTON_INVALID)
                 ? tr("None", "无") : buttonName(g_cfg.hotkeyMod[h]);
             ImGui::Text("%s", mname);
             ImGui::TableSetColumnIndex(2);
-            ImGui::Text("%s", buttonName(g_cfg.hotkeyButton[h]));
+            if (g_cfg.hotkeyAxis[h] != SDL_CONTROLLER_AXIS_INVALID)
+                ImGui::Text("%s", controllerAxisName(g_cfg.hotkeyAxis[h]));
+            else
+                ImGui::Text("%s", buttonName(g_cfg.hotkeyButton[h]));
             ImGui::TableSetColumnIndex(3);
             std::string label = (g_rebindHotkey == h)
                 ? tr("Press combo...", "请按组合键...") : tr("Rebind", "重新绑定");
@@ -3956,6 +4148,12 @@ static void handleEvent(const SDL_Event& e)
         if (gc)
             handleControllerButton(gc, (SDL_GameControllerButton)e.cbutton.button);
     }
+    else if (e.type == SDL_CONTROLLERAXISMOTION)
+    {
+        SDL_GameController* gc = findController(e.caxis.which);
+        if (gc)
+            handleControllerAxis(gc, (SDL_GameControllerAxis)e.caxis.axis, e.caxis.value);
+    }
     else if (e.type == SDL_KEYDOWN)
     {
         if (g_rebindHotkey >= 0 && e.key.keysym.scancode == SDL_SCANCODE_ESCAPE)
@@ -4339,16 +4537,23 @@ int main(int argc, char** argv)
         updateInput();
         pollPadRebind();
         bool fastForward = false;
+        bool rewind = false;
         if (g_emu.gameLoaded())
         {
-            fastForward = !g_emu.paused() && fastForwardHeld();
-            if (fastForward)
+            rewind = rewindHeld();
+            fastForward = !rewind && !g_emu.paused() && fastForwardHeld();
+            if (rewind)
+            {
+                suspendAudio();
+                restoreRewindState();
+            }
+            else if (fastForward)
             {
                 suspendAudio();
                 int frameCount = (g_cfg.fastForwardSpeed <= 0)
                     ? 16 : std::max(1, std::min(16, g_cfg.fastForwardSpeed));
                 for (int i = 0; i < frameCount; ++i)
-                    g_emu.runFrame();
+                    runTrackedFrame();
             }
             else
             {
@@ -4357,7 +4562,7 @@ int main(int argc, char** argv)
                 if (g_audioRunning)
                     pumpAudio();
                 else
-                    g_emu.runFrame();
+                    runTrackedFrame();
             }
         }
 

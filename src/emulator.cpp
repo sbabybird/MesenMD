@@ -411,6 +411,26 @@ bool Emulator::loadState(const std::string& path)
     return api_->unserialize(buf.data(), buf.size());
 }
 
+bool Emulator::captureState(std::vector<uint8_t>& state)
+{
+    if (!coreLoaded_ || !gameLoaded_ || !api_ || !api_->serialize_size || !api_->serialize)
+        return false;
+
+    size_t size = api_->serialize_size();
+    if (size == 0)
+        return false;
+
+    state.resize(size);
+    return api_->serialize(state.data(), state.size());
+}
+
+bool Emulator::restoreState(const std::vector<uint8_t>& state)
+{
+    if (!coreLoaded_ || !gameLoaded_ || !api_ || !api_->unserialize || state.empty())
+        return false;
+    return api_->unserialize(state.data(), state.size());
+}
+
 bool Emulator::saveSram(const std::string& path)
 {
     if (!coreLoaded_ || !gameLoaded_ || !api_ || !api_->get_memory_data || !api_->get_memory_size)

@@ -66,6 +66,8 @@ public:
 
     bool saveState(const std::string& path);
     bool loadState(const std::string& path);
+    bool captureState(std::vector<uint8_t>& state);
+    bool restoreState(const std::vector<uint8_t>& state);
     bool saveSram(const std::string& path);
     bool loadSram(const std::string& path);
     size_t saveStateSize();
